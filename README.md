@@ -70,8 +70,23 @@ ogccdb_rt_close(t);
 Engines with other axis conventions convert ECEF to their own frame (for instance a local
 east-north-up frame at a chosen origin) in their adapter.
 
+## Shared library for engines
+
+`-DOGCCDB_RUNTIME_BUILD_SHARED_C=ON` also builds `libogccdb_runtime_c.so`: the runtime,
+ogccdb-core and everything they use in one shared library that exports only the
+`ogccdb_rt_*` functions. A program loads it at run time and looks the functions up by
+name, so it does not need the same compiler or C++ standard library as the runtime.
+ogccdb-core must then be built with `-DCMAKE_POSITION_INDEPENDENT_CODE=ON`.
+
+## Engine plugin
+
+`plugins/OgcCdbTerrain` is a plugin for a C++ game engine (engine 5.x, `.uplugin`): a
+**CDB Terrain** actor that streams the store around the editor or play camera, built on
+the shared library. `scripts/stage-engine-plugin.sh <project folder>` builds the library
+and copies the plugin into a project. See [its README](plugins/OgcCdbTerrain/README.md).
+
 ## Status
 
-0.1: Elevation (primary terrain) and Imagery (one component). First consumer:
-[ogccdb-viewer](https://github.com/fyrdm/ogccdb-viewer). Next: thin engine adapters on the
-C API, Imagery components and Vstlm, tile-local origins for engine units.
+0.1: Elevation (primary terrain) and Imagery (one component). Consumers:
+[ogccdb-viewer](https://github.com/fyrdm/ogccdb-viewer) and the engine plugin above (first
+version). Next: Imagery components and Vstlm, texture mipmaps.

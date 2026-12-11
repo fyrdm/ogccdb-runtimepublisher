@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.20)
 
 option(OGCCDB_RUNTIME_BUILD_TESTS "Build the tests" ON)
+# A self-contained shared library with only the C API, for programs that load the
+# runtime at run time (engine plugins). ogccdb-core must be built with
+# -DCMAKE_POSITION_INDEPENDENT_CODE=ON to be linked into it.
+option(OGCCDB_RUNTIME_BUILD_SHARED_C "Build the shared C library ogccdb_runtime_c" OFF)
 if(OGCCDB_RUNTIME_BUILD_TESTS)
   list(APPEND VCPKG_MANIFEST_FEATURES tests)
 endif()
@@ -41,6 +45,40 @@ target_compile_options(ogccdb_runtime PRIVATE
   $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic>
   $<$<CXX_COMPILER_ID:MSVC>:/W4>
 )
+
+if(OGCCDB_RUNTIME_BUILD_SHARED_C)
+  # c_api.cpp is compiled again here so that its functions get exported; the rest
+  # comes from the static library. Everything but ogccdb_rt_* stays hidden,
+  # including the C++ standard library and ogccdb-core, so the library can share
+  # a process with code built against another C++ standard library.
+  add_library(ogccdb_runtime_c SHARED src/c_api.cpp)
+  add_library(ogccdb::runtime_c ALIAS ogccdb_runtime_c)
+  set_target_properties(ogccdb_runtime_c PROPERTIES
+    EXPORT_NAME runtime_c
+    C_VISIBILITY_PRESET hidden
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+  )
+  target_compile_definitions(ogccdb_runtime_c PRIVATE OGCCDB_RT_BUILDING_SHARED)
+  target_include_directories(ogccdb_runtime_c PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+  )
+  target_link_libraries(ogccdb_runtime_c PRIVATE ogccdb_runtime)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(ogccdb_runtime_c PRIVATE
+      "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/ogccdb_runtime_c.map"
+      "LINKER:--exclude-libs,ALL"
+      "LINKER:--no-undefined"
+    )
+    set_property(TARGET ogccdb_runtime_c APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/ogccdb_runtime_c.map)
+  endif()
+  install(TARGETS ogccdb_runtime_c
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+  )
+endif()
 
 # Install the library, headers and a CMake package:
 # find_package(ogccdb-runtimepublisher) gives ogccdb::runtime.
@@ -84,4 +122,24 @@ if(OGCCDB_RUNTIME_BUILD_TESTS)
     $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang>:-Wall -Wextra -Wpedantic>
   )
   gtest_discover_tests(ogccdb_runtime_tests)
+
+  # Pure helpers of the engine plugin (no engine headers needed).
+  add_executable(ogccdb_runtime_plugin_tests tests/test_plugin_helpers.cpp)
+  target_include_directories(ogccdb_runtime_plugin_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/plugins/OgcCdbTerrain/Source/OgcCdbTerrain/Private)
+  target_link_libraries(ogccdb_runtime_plugin_tests PRIVATE ogccdb::runtime GTest::gtest_main)
+  gtest_discover_tests(ogccdb_runtime_plugin_tests)
+
+  if(OGCCDB_RUNTIME_BUILD_SHARED_C AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Loads the shared library the way the engine plugin does (dlopen, local
+    # and deep binding) and streams a store through it.
+    add_executable(ogccdb_runtime_shared_tests tests/test_shared_library.cpp)
+    target_compile_definitions(ogccdb_runtime_shared_tests PRIVATE
+      OGCCDB_RT_SHARED_LIBRARY="$<TARGET_FILE:ogccdb_runtime_c>")
+    target_link_libraries(ogccdb_runtime_shared_tests PRIVATE ogccdb::core GTest::gtest_main ${CMAKE_DL_LIBS})
+    target_include_directories(ogccdb_runtime_shared_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/plugins/OgcCdbTerrain/Source/OgcCdbTerrain/Private)
+    add_dependencies(ogccdb_runtime_shared_tests ogccdb_runtime_c)
+    gtest_discover_tests(ogccdb_runtime_shared_tests)
+  endif()
 endif()

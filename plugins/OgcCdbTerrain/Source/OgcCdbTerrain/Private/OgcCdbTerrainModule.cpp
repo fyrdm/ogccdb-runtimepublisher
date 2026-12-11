@@ -1,0 +1,106 @@
+#include "OgcCdbTerrainModule.h"
+
+#include "HAL/PlatformMisc.h"
+#include "HAL/PlatformProcess.h"
+#include "Interfaces/IPluginManager.h"
+#include "Misc/Paths.h"
+#include "OgcCdbRuntimeApi.h"
+
+#if PLATFORM_LINUX
+#include <dlfcn.h>
+#ifndef RTLD_DEEPBIND
+#define RTLD_DEEPBIND 0x00008  // glibc value; hidden when _GNU_SOURCE is not set
+#endif
+#endif
+
+#include <type_traits>
+
+IMPLEMENT_MODULE(FOgcCdbTerrainModule, OgcCdbTerrain)
+
+namespace
+{
+#if PLATFORM_WINDOWS
+const TCHAR* const LibraryFile = TEXT("bin/ogccdb_runtime_c.dll");
+#else
+const TCHAR* const LibraryFile = TEXT("lib/libogccdb_runtime_c.so");
+#endif
+}
+
+FOgcCdbTerrainModule& FOgcCdbTerrainModule::Get()
+{
+	return FModuleManager::LoadModuleChecked<FOgcCdbTerrainModule>(TEXT("OgcCdbTerrain"));
+}
+
+void FOgcCdbTerrainModule::ShutdownModule()
+{
+	// The library stays loaded until the process exits: worker threads of a
+	// runtime that was not closed must not lose their code.
+	Api.Reset();
+}
+
+const FOgcCdbRuntimeApi* FOgcCdbTerrainModule::GetRuntimeApi()
+{
+	if (bTriedLoad)
+	{
+		return Api.Get();
+	}
+	bTriedLoad = true;
+
+	// OGCCDB_RUNTIME_LIBRARY overrides the copy inside the plugin.
+	LibraryPath = FPlatformMisc::GetEnvironmentVariable(TEXT("OGCCDB_RUNTIME_LIBRARY"));
+	if (LibraryPath.IsEmpty())
+	{
+		const TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("OgcCdbTerrain"));
+		const FString BaseDir = Plugin.IsValid() ? Plugin->GetBaseDir() : FString();
+		LibraryPath = FPaths::Combine(BaseDir, TEXT("Source/ThirdParty/OgcCdbRuntime"), LibraryFile);
+	}
+	LibraryPath = FPaths::ConvertRelativePathToFull(LibraryPath);
+
+#if PLATFORM_LINUX
+	// Local, deep binding: the library and what it pulls in (the C++ standard
+	// library, GDAL, ...) use their own symbols first, not same-named ones the
+	// process has already loaded.
+	LibraryHandle = dlopen(TCHAR_TO_UTF8(*LibraryPath), RTLD_NOW | RTLD_LOCAL | RTLD_DEEPBIND);
+	if (!LibraryHandle)
+	{
+		const char* Error = dlerror();
+		LoadError = FString::Printf(TEXT("Cannot load %s: %s"), *LibraryPath, Error ? UTF8_TO_TCHAR(Error) : TEXT("unknown error"));
+		return nullptr;
+	}
+	auto Find = [this](const char* Name) { return dlsym(LibraryHandle, Name); };
+#else
+	LibraryHandle = FPlatformProcess::GetDllHandle(*LibraryPath);
+	if (!LibraryHandle)
+	{
+		LoadError = FString::Printf(TEXT("Cannot load %s"), *LibraryPath);
+		return nullptr;
+	}
+	auto Find = [this](const char* Name) { return FPlatformProcess::GetDllExport(LibraryHandle, UTF8_TO_TCHAR(Name)); };
+#endif
+
+	TUniquePtr<FOgcCdbRuntimeApi> Loaded = MakeUnique<FOgcCdbRuntimeApi>();
+	FString Missing;
+	auto Bind = [&](auto& Function, const char* Name)
+	{
+		Function = reinterpret_cast<std::remove_reference_t<decltype(Function)>>(Find(Name));
+		if (!Function)
+		{
+			Missing += FString::Printf(TEXT(" %s"), UTF8_TO_TCHAR(Name));
+		}
+	};
+	Bind(Loaded->DefaultOptions, "ogccdb_rt_default_options");
+	Bind(Loaded->Open, "ogccdb_rt_open");
+	Bind(Loaded->Close, "ogccdb_rt_close");
+	Bind(Loaded->LastError, "ogccdb_rt_last_error");
+	Bind(Loaded->Update, "ogccdb_rt_update");
+	Bind(Loaded->GetTile, "ogccdb_rt_get_tile");
+	Bind(Loaded->GetStats, "ogccdb_rt_get_stats");
+	Bind(Loaded->Extent, "ogccdb_rt_extent");
+	if (!Missing.IsEmpty())
+	{
+		LoadError = FString::Printf(TEXT("%s lacks:%s"), *LibraryPath, *Missing);
+		return nullptr;
+	}
+	Api = MoveTemp(Loaded);
+	return Api.Get();
+}
