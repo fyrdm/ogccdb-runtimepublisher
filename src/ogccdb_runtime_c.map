@@ -1,0 +1,7 @@
+/* Symbols the shared C library exports: the C API only. */
+{
+  global:
+    ogccdb_rt_*;
+  local:
+    *;
+};

@@ -13,6 +13,21 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* OGCCDB_RT_API marks the functions of the C API. The shared library
+ * (ogccdb_runtime_c) exports only these; programs that link it directly on
+ * Windows define OGCCDB_RT_USING_SHARED. Static linking needs nothing. */
+#if defined(OGCCDB_RT_BUILDING_SHARED)
+#  if defined(_WIN32)
+#    define OGCCDB_RT_API __declspec(dllexport)
+#  else
+#    define OGCCDB_RT_API __attribute__((visibility("default")))
+#  endif
+#elif defined(OGCCDB_RT_USING_SHARED) && defined(_WIN32)
+#  define OGCCDB_RT_API __declspec(dllimport)
+#else
+#  define OGCCDB_RT_API
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -66,30 +81,30 @@ typedef struct ogccdb_rt_stats {
 } ogccdb_rt_stats;
 
 /* Fills `o` with the defaults. */
-void ogccdb_rt_default_options(ogccdb_rt_options* o);
+OGCCDB_RT_API void ogccdb_rt_default_options(ogccdb_rt_options* o);
 
 /* Opens a CDB 1.3 store. `options` may be NULL. Returns NULL on error; see
  * ogccdb_rt_last_error(). */
-ogccdb_rt_terrain* ogccdb_rt_open(const char* cdb_root, const ogccdb_rt_options* options);
-void ogccdb_rt_close(ogccdb_rt_terrain* t);
+OGCCDB_RT_API ogccdb_rt_terrain* ogccdb_rt_open(const char* cdb_root, const ogccdb_rt_options* options);
+OGCCDB_RT_API void ogccdb_rt_close(ogccdb_rt_terrain* t);
 
 /* Message of the last error on this thread; empty if none. */
-const char* ogccdb_rt_last_error(void);
+OGCCDB_RT_API const char* ogccdb_rt_last_error(void);
 
 /* Selects and queues tiles for `camera`; returns the number of tiles to draw,
  * or -1 on error. */
-int ogccdb_rt_update(ogccdb_rt_terrain* t, const ogccdb_rt_camera* camera);
+OGCCDB_RT_API int ogccdb_rt_update(ogccdb_rt_terrain* t, const ogccdb_rt_camera* camera);
 /* Tile `i` of the last update; returns 0, or -1 if `i` is out of range. */
-int ogccdb_rt_get_tile(const ogccdb_rt_terrain* t, int i, ogccdb_rt_tile* out);
-void ogccdb_rt_get_stats(const ogccdb_rt_terrain* t, ogccdb_rt_stats* out);
+OGCCDB_RT_API int ogccdb_rt_get_tile(const ogccdb_rt_terrain* t, int i, ogccdb_rt_tile* out);
+OGCCDB_RT_API void ogccdb_rt_get_stats(const ogccdb_rt_terrain* t, ogccdb_rt_stats* out);
 /* Blocks until no tile is queued or loading. */
-void ogccdb_rt_wait_idle(const ogccdb_rt_terrain* t);
+OGCCDB_RT_API void ogccdb_rt_wait_idle(const ogccdb_rt_terrain* t);
 
 /* Extent of the store's geocells in degrees; returns 0, or -1 if empty. */
-int ogccdb_rt_extent(const ogccdb_rt_terrain* t, double* south, double* west, double* north, double* east);
+OGCCDB_RT_API int ogccdb_rt_extent(const ogccdb_rt_terrain* t, double* south, double* west, double* north, double* east);
 
-void ogccdb_rt_geodetic_to_ecef(double lat_deg, double lon_deg, double height, double out[3]);
-void ogccdb_rt_ecef_to_geodetic(const double in[3], double* lat_deg, double* lon_deg, double* height);
+OGCCDB_RT_API void ogccdb_rt_geodetic_to_ecef(double lat_deg, double lon_deg, double height, double out[3]);
+OGCCDB_RT_API void ogccdb_rt_ecef_to_geodetic(const double in[3], double* lat_deg, double* lon_deg, double* height);
 
 #ifdef __cplusplus
 }

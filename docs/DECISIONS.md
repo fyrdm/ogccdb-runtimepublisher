@@ -17,3 +17,16 @@
 - 2026-11-10 — `children` of a tile is implemented here (inverse of
   `ogccdb::cdb13::parent_tile`, Vol 1 §7.1.2.3). It is pure addressing and should move to
   ogccdb-core in its next minor release.
+- 2026-12-11 — Engines use the runtime as a shared library (`ogccdb_runtime_c`) that
+  exports only the C API and hides everything else (version script, `--exclude-libs`).
+  The engine plugin loads it with `dlopen(RTLD_LOCAL | RTLD_DEEPBIND)`, so the runtime's
+  C++ standard library and GDAL never resolve to same-named symbols in the engine
+  process, whose C++ standard library and bundled third-party code can differ.
+- 2026-12-11 — Engine world frame: local east-north-up at an origin (default: centre of
+  the store's extent), X east, Y south, Z up, centimetres, earth curvature kept. Tiles
+  are components placed at their double-precision centre with float vertex offsets.
+  A georeferencing component of the engine is not used, to keep the plugin small.
+- 2026-12-11 — The engine plugin switches the visible tile set only when every tile
+  of the new set is uploaded (uploads are capped per frame), so it never shows holes;
+  this mirrors the runtime's own rule that a tile stays drawn until its children are
+  ready (2026-11-10 entry above).
