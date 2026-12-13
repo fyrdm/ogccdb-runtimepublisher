@@ -44,7 +44,7 @@ struct FCdbTerrainState
 
 namespace
 {
-constexpr double DegToRad = 3.14159265358979323846 / 180.0;
+constexpr double RadiansPerDegree = 3.14159265358979323846 / 180.0;
 
 FVector ToFVector(const double V[3])
 {
@@ -339,18 +339,22 @@ void ACdbTerrainActor::Tick(float DeltaSeconds)
 		return;  // while playing, the play world's copy of this actor streams
 	}
 #endif
-	if (!OpenStore())
-	{
-		return;
-	}
 
 	FVector Location;
 	FRotator Rotation;
 	float FovX = 90.0f;
 	FIntPoint Size(0, 0);
-	if (!GetViewCamera(Location, Rotation, FovX, Size) || Size.X <= 0 || Size.Y <= 0)
+	if (GetViewCamera(Location, Rotation, FovX, Size))
 	{
-		return;
+		UpdateForView(Location, Rotation, FovX, Size);
+	}
+}
+
+bool ACdbTerrainActor::UpdateForView(const FVector& Location, const FRotator& Rotation, float FovXDegrees, FIntPoint ViewportSize)
+{
+	if (ViewportSize.X <= 0 || ViewportSize.Y <= 0 || !OpenStore())
+	{
+		return false;
 	}
 
 	// Camera in this actor's frame, then in ECEF.
@@ -367,10 +371,10 @@ void ACdbTerrainActor::Tick(float DeltaSeconds)
 	State->Frame.PositionToEcef(P, Camera.position);
 	State->Frame.DirectionToEcef(F, Camera.direction);
 	State->Frame.DirectionToEcef(U, Camera.up);
-	Camera.aspect = static_cast<double>(Size.X) / Size.Y;
+	Camera.aspect = static_cast<double>(ViewportSize.X) / ViewportSize.Y;
 	// The engine's field of view is horizontal; the runtime wants the vertical one.
-	Camera.fov_y = 2.0 * std::atan(std::tan(0.5 * FovX * DegToRad) / Camera.aspect);
-	Camera.viewport_height = Size.Y;
+	Camera.fov_y = 2.0 * std::atan(std::tan(0.5 * FovXDegrees * RadiansPerDegree) / Camera.aspect);
+	Camera.viewport_height = ViewportSize.Y;
 	Camera.near_plane = 1.0;
 	Camera.far_plane = 2.0e7;
 
@@ -379,7 +383,7 @@ void ACdbTerrainActor::Tick(float DeltaSeconds)
 	if (Count < 0)
 	{
 		Status = FString::Printf(TEXT("Update failed: %s"), UTF8_TO_TCHAR(Api.LastError()));
-		return;
+		return false;
 	}
 
 	std::vector<ogccdb_rt_tile> Tiles(static_cast<std::size_t>(Count));
@@ -444,11 +448,26 @@ void ACdbTerrainActor::Tick(float DeltaSeconds)
 			Changes.Switched ? TEXT("shown") : TEXT("uploading"), static_cast<unsigned long long>(Stats.loading),
 			static_cast<unsigned long long>(Stats.queued), TileMeshes.Num(),
 			static_cast<unsigned long long>(Stats.failed_total));
-		if (World->IsGameWorld() && GEngine)
+		const UWorld* World = GetWorld();
+		if (World && World->IsGameWorld() && GEngine)
 		{
 			GEngine->AddOnScreenDebugMessage(static_cast<uint64>(GetUniqueID()), 0.6f, FColor::White, Status);
 		}
 	}
+	return true;
+}
+
+int32 ACdbTerrainActor::GetShownTileCount() const
+{
+	int32 Shown = 0;
+	for (const UProceduralMeshComponent* Mesh : TileMeshes)
+	{
+		if (IsValid(Mesh) && Mesh->IsVisible())
+		{
+			++Shown;
+		}
+	}
+	return Shown;
 }
 
 bool ACdbTerrainActor::GeodeticToWorld(double Latitude, double Longitude, double Height, FVector& WorldLocation) const

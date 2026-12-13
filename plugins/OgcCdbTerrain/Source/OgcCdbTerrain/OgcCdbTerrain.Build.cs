@@ -21,13 +21,26 @@ public class OgcCdbTerrain : ModuleRules
 		string RuntimeDir = Path.GetFullPath(Path.Combine(ModuleDirectory, "..", "ThirdParty", "OgcCdbRuntime"));
 		PrivateIncludePaths.Add(Path.Combine(RuntimeDir, "include"));
 
-		// Ship the library with packaged builds (same path, relative to the plugin).
-		string Library = Target.Platform == UnrealTargetPlatform.Win64
-			? Path.Combine(RuntimeDir, "bin", "ogccdb_runtime_c.dll")
-			: Path.Combine(RuntimeDir, "lib", "libogccdb_runtime_c.so");
-		if (File.Exists(Library))
+		// Ship the library with packaged builds (same paths, relative to the plugin).
+		// On Windows its folder also holds the DLLs it needs and GDAL's plugins.
+		if (Target.Platform == UnrealTargetPlatform.Win64)
 		{
-			RuntimeDependencies.Add(Library);
+			string BinDir = Path.Combine(RuntimeDir, "bin");
+			if (Directory.Exists(BinDir))
+			{
+				foreach (string DllFile in Directory.GetFiles(BinDir, "*.dll", SearchOption.AllDirectories))
+				{
+					RuntimeDependencies.Add(DllFile);
+				}
+			}
+		}
+		else
+		{
+			string Library = Path.Combine(RuntimeDir, "lib", "libogccdb_runtime_c.so");
+			if (File.Exists(Library))
+			{
+				RuntimeDependencies.Add(Library);
+			}
 		}
 	}
 }

@@ -114,6 +114,19 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "CDB")
 	bool WorldToGeodetic(const FVector& WorldLocation, double& Latitude, double& Longitude, double& Height) const;
 
+	/**
+	 * Streams for a camera given in world space (horizontal field of view in
+	 * degrees, viewport in pixels): opens the store if needed, uploads new tiles
+	 * and shows or hides tiles. Tick() calls it with the editor or player camera.
+	 * Returns false if the store is not open or the update failed (see Status).
+	 */
+	bool UpdateForView(const FVector& Location, const FRotator& Rotation, float FovXDegrees, FIntPoint ViewportSize);
+
+	/** Tile components in the engine, shown or hidden. */
+	int32 GetTileCount() const { return TileMeshes.Num(); }
+	/** Tile components on screen. */
+	int32 GetShownTileCount() const;
+
 	virtual void Tick(float DeltaSeconds) override;
 	virtual bool ShouldTickIfViewportsOnly() const override { return true; }
 	virtual void EndPlay(const EEndPlayReason::Type Reason) override;

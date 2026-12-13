@@ -69,6 +69,10 @@ const FOgcCdbRuntimeApi* FOgcCdbTerrainModule::GetRuntimeApi()
 	}
 	auto Find = [this](const char* Name) { return dlsym(LibraryHandle, Name); };
 #else
+	// The GDAL DLLs and the DLLs they need are copied next to the library;
+	// the folder stays on the DLL search path, since GDAL loads its format
+	// plugins (and their DLLs) later, when a store is opened.
+	FPlatformProcess::PushDllDirectory(*FPaths::GetPath(LibraryPath));
 	LibraryHandle = FPlatformProcess::GetDllHandle(*LibraryPath);
 	if (!LibraryHandle)
 	{
@@ -100,6 +104,15 @@ const FOgcCdbRuntimeApi* FOgcCdbTerrainModule::GetRuntimeApi()
 	{
 		LoadError = FString::Printf(TEXT("%s lacks:%s"), *LibraryPath, *Missing);
 		return nullptr;
+	}
+	Loaded->SetOption = reinterpret_cast<decltype(Loaded->SetOption)>(Find("ogccdb_rt_set_option"));
+
+	// GDAL format plugins (JPEG 2000 imagery) bundled next to the library.
+	const FString PluginDir = FPaths::Combine(FPaths::GetPath(LibraryPath), TEXT("gdalplugins"));
+	if (Loaded->SetOption && FPaths::DirectoryExists(PluginDir) &&
+		FPlatformMisc::GetEnvironmentVariable(TEXT("GDAL_DRIVER_PATH")).IsEmpty())
+	{
+		Loaded->SetOption("GDAL_DRIVER_PATH", TCHAR_TO_UTF8(*PluginDir));
 	}
 	Api = MoveTemp(Loaded);
 	return Api.Get();

@@ -7,17 +7,23 @@ Imagery, around the camera, in the editor viewport and in play. Everything else
 happens in the runtime, which the plugin loads as the shared library
 `libogccdb_runtime_c.so` through its C API.
 
-Status: first version, not yet built against the engine. Linux first; the Windows
-path is written but untested.
+Status: first version. Linux and Windows (x64).
 
 ## Install into a project
 
 1. Create (or open) a C++ project with the engine. A Blueprint-only project gets a
    C++ module when you add any C++ class from the editor.
-2. From this repository:
+2. From this repository, on Linux:
    ```bash
    scripts/stage-engine-plugin.sh <project folder>
    ```
+   On Windows, from a PowerShell with the conda environment and the compiler's x64
+   developer environment active (as for the viewer's `scripts\build-all.ps1`):
+   ```powershell
+   scripts\stage-engine-plugin.ps1 <project folder>
+   ```
+   On Windows the DLLs the runtime loads (GDAL and its dependencies) and GDAL's
+   format plugins are copied next to `ogccdb_runtime_c.dll`.
    It builds ogccdb-core and the runtime (`libogccdb_runtime_c.so`, which exports
    only the `ogccdb_rt_*` functions) and copies the plugin with the library to
    `<project>/Plugins/OgcCdbTerrain`. Needs the same packages as building the
@@ -49,6 +55,10 @@ path is written but untested.
 `Status` in the details panel (and on screen while playing) shows tiles drawn,
 loading and failed, or why the store did not open.
 
+Automation test `OgcCdb.Terrain.StreamsAStore` streams a store with no viewport; set
+`OGCCDB_TEST_CDB` to a store folder and run
+`<editor command-line program> <project>.uproject -ExecCmds="Automation RunTests OgcCdb; Quit" -unattended -nullrhi`.
+
 Blueprint functions: **Geodetic To World** and **World To Geodetic** convert
 between WGS-84 latitude, longitude, height and world positions.
 
@@ -73,11 +83,14 @@ reuse and the ones seen longest ago are destroyed. The plain C++ parts of this
 
 ## Loading the library
 
-The module loads `Source/ThirdParty/OgcCdbRuntime/lib/libogccdb_runtime_c.so` from
-the plugin folder (override with the environment variable `OGCCDB_RUNTIME_LIBRARY`)
-with local and deep binding, so the runtime, the C++ standard library it was built
-with and GDAL keep their own symbols apart from the engine's. GDAL and pugixml come
-from the system, as for the other ogccdb programs.
+Linux: the module loads `Source/ThirdParty/OgcCdbRuntime/lib/libogccdb_runtime_c.so`
+from the plugin folder (override with the environment variable
+`OGCCDB_RUNTIME_LIBRARY`) with local and deep binding, so the runtime, the C++
+standard library it was built with and GDAL keep their own symbols apart from the
+engine's. GDAL and pugixml come from the system, as for the other ogccdb programs.
+
+Windows: it loads `Source/ThirdParty/OgcCdbRuntime/bin/ogccdb_runtime_c.dll` with that
+folder on the DLL search path, and points GDAL at the `gdalplugins` folder there.
 
 ## Limits of this version
 

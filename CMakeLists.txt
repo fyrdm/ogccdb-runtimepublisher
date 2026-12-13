@@ -40,7 +40,8 @@ target_include_directories(ogccdb_runtime PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
-target_link_libraries(ogccdb_runtime PUBLIC ogccdb::core Threads::Threads)
+# GDAL (found by ogccdb-core's package) only for its configuration options in the C API.
+target_link_libraries(ogccdb_runtime PUBLIC ogccdb::core Threads::Threads PRIVATE GDAL::GDAL)
 target_compile_options(ogccdb_runtime PRIVATE
   $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic>
   $<$<CXX_COMPILER_ID:MSVC>:/W4>
@@ -64,7 +65,7 @@ if(OGCCDB_RUNTIME_BUILD_SHARED_C)
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
   )
-  target_link_libraries(ogccdb_runtime_c PRIVATE ogccdb_runtime)
+  target_link_libraries(ogccdb_runtime_c PRIVATE ogccdb_runtime GDAL::GDAL)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(ogccdb_runtime_c PRIVATE
       "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/ogccdb_runtime_c.map"
@@ -117,7 +118,7 @@ if(OGCCDB_RUNTIME_BUILD_TESTS)
     tests/test_c_api.c
     tests/test_c_api.cpp
   )
-  target_link_libraries(ogccdb_runtime_tests PRIVATE ogccdb::runtime GTest::gtest_main)
+  target_link_libraries(ogccdb_runtime_tests PRIVATE ogccdb::runtime GDAL::GDAL GTest::gtest_main)
   target_compile_options(ogccdb_runtime_tests PRIVATE
     $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang>:-Wall -Wextra -Wpedantic>
   )

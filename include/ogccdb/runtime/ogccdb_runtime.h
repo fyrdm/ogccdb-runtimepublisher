@@ -100,6 +100,11 @@ OGCCDB_RT_API void ogccdb_rt_get_stats(const ogccdb_rt_terrain* t, ogccdb_rt_sta
 /* Blocks until no tile is queued or loading. */
 OGCCDB_RT_API void ogccdb_rt_wait_idle(const ogccdb_rt_terrain* t);
 
+/* Sets a configuration option of the raster library the runtime reads with
+ * (GDAL) for this process, for example GDAL_DRIVER_PATH when its format plugins
+ * sit next to a bundled copy. Call before ogccdb_rt_open(). NULL `value` clears. */
+OGCCDB_RT_API void ogccdb_rt_set_option(const char* key, const char* value);
+
 /* Extent of the store's geocells in degrees; returns 0, or -1 if empty. */
 OGCCDB_RT_API int ogccdb_rt_extent(const ogccdb_rt_terrain* t, double* south, double* west, double* north, double* east);
 

@@ -53,7 +53,7 @@ TEST(SharedLibrary, ExportsOnlyTheCApi) {
     ASSERT_NE(lib.handle, nullptr) << dlerror();
     for (const char* name : {"ogccdb_rt_default_options", "ogccdb_rt_open", "ogccdb_rt_close", "ogccdb_rt_last_error",
                              "ogccdb_rt_update", "ogccdb_rt_get_tile", "ogccdb_rt_get_stats", "ogccdb_rt_wait_idle",
-                             "ogccdb_rt_extent", "ogccdb_rt_geodetic_to_ecef", "ogccdb_rt_ecef_to_geodetic"}) {
+                             "ogccdb_rt_extent", "ogccdb_rt_set_option", "ogccdb_rt_geodetic_to_ecef", "ogccdb_rt_ecef_to_geodetic"}) {
         EXPECT_NE(dlsym(lib.handle, name), nullptr) << name;
     }
     // A C++ function of the runtime and one of the standard library stay hidden.

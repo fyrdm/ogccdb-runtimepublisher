@@ -13,4 +13,5 @@ struct FOgcCdbRuntimeApi
 	decltype(&ogccdb_rt_get_tile) GetTile = nullptr;
 	decltype(&ogccdb_rt_get_stats) GetStats = nullptr;
 	decltype(&ogccdb_rt_extent) Extent = nullptr;
+	decltype(&ogccdb_rt_set_option) SetOption = nullptr;  // may be missing in older libraries
 };
