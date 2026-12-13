@@ -279,7 +279,12 @@ UMaterialInterface* ACdbTerrainActor::GetTileMaterial()
 		UMaterialEditingLibrary::CreateMaterialExpression(Material, UMaterialExpressionConstant::StaticClass(), -400, 300));
 	Roughness->R = 1.0f;
 	UMaterialEditingLibrary::ConnectMaterialProperty(Roughness, TEXT(""), MP_Roughness);
-	UMaterialEditingLibrary::RecompileMaterial(Material);
+	// Compile asynchronously. UMaterialEditingLibrary::RecompileMaterial would also
+	// build texture streaming data, which compiles debug view shaders in a modal
+	// dialog on the game thread and can block the editor for minutes on a fresh
+	// shader cache; a transient material with run-time textures needs none.
+	Material->PreEditChange(nullptr);
+	Material->PostEditChange();
 	GeneratedMaterial = Material;
 #else
 	UE_LOG(LogCdbTerrain, Warning, TEXT("No Tile Material set; tiles use the default material."));
