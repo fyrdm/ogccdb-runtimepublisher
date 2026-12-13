@@ -12,7 +12,7 @@ public class OgcCdbTerrain : ModuleRules
 		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 
 		PublicDependencyModuleNames.AddRange(new string[] { "Core", "CoreUObject", "Engine", "ProceduralMeshComponent" });
-		PrivateDependencyModuleNames.AddRange(new string[] { "Projects", "RenderCore", "RHI" });
+		PrivateDependencyModuleNames.AddRange(new string[] { "Projects", "RenderCore", "RHI", "InputCore" });
 		if (Target.bBuildEditor)
 		{
 			PrivateDependencyModuleNames.AddRange(new string[] { "UnrealEd", "MaterialEditor" });

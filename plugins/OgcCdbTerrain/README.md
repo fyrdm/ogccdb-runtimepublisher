@@ -59,6 +59,10 @@ Automation test `OgcCdb.Terrain.StreamsAStore` streams a store with no viewport;
 `OGCCDB_TEST_CDB` to a store folder and run
 `<editor command-line program> <project>.uproject -ExecCmds="Automation RunTests OgcCdb; Quit" -unattended -nullrhi`.
 
+**CDB Fly Pawn** and **CDB Fly Game Mode**: a free-flying camera for play, from 5 m/s
+to 5 km/s (mouse wheel; Shift for 5 times faster). Set the level's GameMode Override
+(World Settings) to CDB Fly Game Mode to fly with it.
+
 Blueprint functions: **Geodetic To World** and **World To Geodetic** convert
 between WGS-84 latitude, longitude, height and world positions.
 
