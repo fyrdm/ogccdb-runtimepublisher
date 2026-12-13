@@ -23,7 +23,7 @@ public class OgcCdbTerrain : ModuleRules
 
 		// Ship the library with packaged builds (same paths, relative to the plugin).
 		// On Windows its folder also holds the DLLs it needs and GDAL's plugins,
-		// and share/proj holds PROJ's database.
+		// and share holds PROJ's database and GDAL's data files.
 		if (Target.Platform == UnrealTargetPlatform.Win64)
 		{
 			string BinDir = Path.Combine(RuntimeDir, "bin");
@@ -34,12 +34,12 @@ public class OgcCdbTerrain : ModuleRules
 					RuntimeDependencies.Add(DllFile);
 				}
 			}
-			string ProjDir = Path.Combine(RuntimeDir, "share", "proj");
-			if (Directory.Exists(ProjDir))
+			string ShareDir = Path.Combine(RuntimeDir, "share");
+			if (Directory.Exists(ShareDir))
 			{
-				foreach (string ProjFile in Directory.GetFiles(ProjDir, "*", SearchOption.AllDirectories))
+				foreach (string DataFile in Directory.GetFiles(ShareDir, "*", SearchOption.AllDirectories))
 				{
-					RuntimeDependencies.Add(ProjFile);
+					RuntimeDependencies.Add(DataFile);
 				}
 			}
 		}

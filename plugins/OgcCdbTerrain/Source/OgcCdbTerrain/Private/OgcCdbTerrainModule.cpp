@@ -114,6 +114,18 @@ const FOgcCdbRuntimeApi* FOgcCdbTerrainModule::GetRuntimeApi()
 	{
 		Loaded->SetOption("GDAL_DRIVER_PATH", TCHAR_TO_UTF8(*PluginDir));
 	}
+	// PROJ's database and GDAL's data files bundled with the library (Windows):
+	// they win over PROJ_LIB / GDAL_DATA in the environment, which other
+	// installations set machine-wide and which point at files of other versions.
+	const FString ShareDir = FPaths::Combine(FPaths::GetPath(LibraryPath), TEXT(".."), TEXT("share"));
+	if (Loaded->SetOption && FPaths::FileExists(FPaths::Combine(ShareDir, TEXT("proj"), TEXT("proj.db"))))
+	{
+		Loaded->SetOption("PROJ_DATA", TCHAR_TO_UTF8(*FPaths::ConvertRelativePathToFull(FPaths::Combine(ShareDir, TEXT("proj")))));
+	}
+	if (Loaded->SetOption && FPaths::DirectoryExists(FPaths::Combine(ShareDir, TEXT("gdal"))))
+	{
+		Loaded->SetOption("GDAL_DATA", TCHAR_TO_UTF8(*FPaths::ConvertRelativePathToFull(FPaths::Combine(ShareDir, TEXT("gdal")))));
+	}
 	Api = MoveTemp(Loaded);
 	return Api.Get();
 }

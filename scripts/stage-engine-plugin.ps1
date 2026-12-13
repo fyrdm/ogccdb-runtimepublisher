@@ -132,15 +132,18 @@ if ($plugins) {
     Write-Warning "no GDAL plugin folder found: JPEG 2000 imagery will not load"
 }
 
-# PROJ's database: without PROJ_DATA set (the engine's process has none), PROJ looks
-# in ..\share\proj next to its own DLL.
+# PROJ's database and GDAL's data files. The plugin points PROJ_DATA and GDAL_DATA
+# (as GDAL options) at these, so PROJ_LIB / GDAL_DATA of other installations in the
+# environment are not used; without the plugin, PROJ also finds ..\share\proj next
+# to its own DLL.
+if (Test-Path "$third\share") { Remove-Item -Recurse -Force "$third\share" }
+New-Item -ItemType Directory -Force "$third\share" | Out-Null
 if (Test-Path "$deps\share\proj\proj.db") {
-    if (Test-Path "$third\share") { Remove-Item -Recurse -Force "$third\share" }
-    New-Item -ItemType Directory -Force "$third\share" | Out-Null
     Copy-Item -Recurse "$deps\share\proj" "$third\share\proj"
 } else {
     Write-Warning "no proj.db in $deps\share\proj: coordinate transformations will fail"
 }
+if (Test-Path "$deps\share\gdal") { Copy-Item -Recurse "$deps\share\gdal" "$third\share\gdal" }
 if ($missing) { Write-Warning "DLLs not found: $($missing -join ', ')" }
 Write-Host "DLLs next to the runtime: $((Get-ChildItem "$bin\*.dll").Count)"
 
