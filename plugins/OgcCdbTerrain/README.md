@@ -91,6 +91,8 @@ engine's. GDAL and pugixml come from the system, as for the other ogccdb program
 
 Windows: it loads `Source/ThirdParty/OgcCdbRuntime/bin/ogccdb_runtime_c.dll` with that
 folder on the DLL search path, and points GDAL at the `gdalplugins` folder there.
+PROJ finds its database in `Source/ThirdParty/OgcCdbRuntime/share/proj` (next to `bin`)
+without `PROJ_DATA`; the staging script copies it there.
 
 ## Limits of this version
 

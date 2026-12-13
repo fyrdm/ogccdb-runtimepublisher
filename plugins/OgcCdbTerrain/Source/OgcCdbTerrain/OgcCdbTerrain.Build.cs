@@ -22,7 +22,8 @@ public class OgcCdbTerrain : ModuleRules
 		PrivateIncludePaths.Add(Path.Combine(RuntimeDir, "include"));
 
 		// Ship the library with packaged builds (same paths, relative to the plugin).
-		// On Windows its folder also holds the DLLs it needs and GDAL's plugins.
+		// On Windows its folder also holds the DLLs it needs and GDAL's plugins,
+		// and share/proj holds PROJ's database.
 		if (Target.Platform == UnrealTargetPlatform.Win64)
 		{
 			string BinDir = Path.Combine(RuntimeDir, "bin");
@@ -31,6 +32,14 @@ public class OgcCdbTerrain : ModuleRules
 				foreach (string DllFile in Directory.GetFiles(BinDir, "*.dll", SearchOption.AllDirectories))
 				{
 					RuntimeDependencies.Add(DllFile);
+				}
+			}
+			string ProjDir = Path.Combine(RuntimeDir, "share", "proj");
+			if (Directory.Exists(ProjDir))
+			{
+				foreach (string ProjFile in Directory.GetFiles(ProjDir, "*", SearchOption.AllDirectories))
+				{
+					RuntimeDependencies.Add(ProjFile);
 				}
 			}
 		}
