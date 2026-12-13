@@ -29,9 +29,13 @@
 - 2026-12-11 — The engine plugin switches the visible tile set only when every tile
   of the new set is uploaded (uploads are capped per frame), so it never shows holes;
   this mirrors the runtime's own rule that a tile stays drawn until its children are
-  ready (2026-11-10 entry above).
+  ready (2026-11-10 entry above). (Refined 2026-12-13, below.)
 - 2026-12-13 — The strip past the last post on an elevation tile's east and south edges
   (Vol 1 §10.6.1) is interpolated towards the neighbour tiles' posts on that edge, of
   whatever LOD covers it, read through the same cache; the flat nearest-post strip is
   kept only where there is no neighbour (store edge). A step of one post spacing of
   slope showed as a dark wall in the engine, whose lighting shades the vertical skirt.
+- 2026-12-13 — The plugin switches per region instead of the whole set: drawn and shown
+  tiles that overlap (one covers the other) form a region, which switches once its drawn
+  tiles are uploaded. Waiting for the whole set left the screen edges empty while the
+  camera moved, since the set changed every frame and never completed.

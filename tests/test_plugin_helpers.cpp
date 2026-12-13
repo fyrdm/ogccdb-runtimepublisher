@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <functional>
 
 #include "OgcCdbGeoFrame.h"
 #include "OgcCdbTileResidency.h"
@@ -152,4 +153,79 @@ TEST(TileResidency, NeverEvictsATileThatIsWaitingToBeShown) {
     EXPECT_FALSE(ch.Switched);
     EXPECT_TRUE(ch.Evict.empty());
     EXPECT_TRUE(r.IsUploaded(b));
+}
+
+TEST(TileResidency, CoversFollowsTheTileTree) {
+    using OgcCdb::Covers;
+    using OgcCdb::Overlaps;
+    EXPECT_TRUE(Covers({47, 8, -3, 0, 0}, {47, 8, 5, 17, 30}));  // a negative LOD covers its geocell
+    EXPECT_FALSE(Covers({47, 8, -3, 0, 0}, {47, 9, 5, 17, 30}));
+    EXPECT_TRUE(Covers({47, 8, 1, 1, 0}, {47, 8, 3, 5, 2}));     // (5 >> 2, 2 >> 2) = (1, 0)
+    EXPECT_FALSE(Covers({47, 8, 1, 1, 1}, {47, 8, 3, 5, 2}));
+    EXPECT_FALSE(Covers({47, 8, 3, 5, 2}, {47, 8, 1, 1, 0}));    // finer never covers coarser
+    EXPECT_TRUE(Overlaps({47, 8, 3, 5, 2}, {47, 8, 1, 1, 0}));
+    EXPECT_FALSE(Overlaps({47, 8, 2, 0, 0}, {47, 8, 2, 0, 1}));  // neighbours
+}
+
+TEST(TileResidency, NewTilesAppearWithoutWaitingForOtherRegions) {
+    // The camera turns: a stays where it was and refines into b, c; x comes into view.
+    TileResidency r;
+    const TileKey a{47, 8, 1, 0, 0}, b{47, 8, 2, 0, 0}, c{47, 8, 2, 0, 1}, x{47, 8, 1, 1, 1}, gone{47, 8, 1, 0, 1};
+    r.Add(a);
+    r.Add(gone);
+    ASSERT_TRUE(r.Apply({a, gone}).Switched);
+
+    r.Add(b);
+    r.Add(x);  // c is not uploaded yet
+    auto ch = r.Apply({b, c, x});
+    EXPECT_FALSE(ch.Switched);
+    EXPECT_TRUE(r.IsShown(a));      // waits for c
+    EXPECT_FALSE(r.IsShown(b));
+    EXPECT_TRUE(r.IsShown(x));      // nothing was shown there: at once
+    EXPECT_FALSE(r.IsShown(gone));  // out of view: hidden at once
+    EXPECT_TRUE(r.IsUploaded(gone));
+
+    r.Add(c);
+    ch = r.Apply({b, c, x});
+    EXPECT_TRUE(ch.Switched);
+    EXPECT_FALSE(r.IsShown(a));
+    EXPECT_TRUE(r.IsShown(b));
+    EXPECT_TRUE(r.IsShown(c));
+    EXPECT_TRUE(r.IsShown(x));
+}
+
+TEST(TileResidency, ShownTilesNeverOverlap) {
+    // Random walks over a small tree: whatever is drawn and uploaded, no two shown tiles overlap.
+    std::vector<TileKey> all;
+    for (int lod = 0; lod <= 3; ++lod) {
+        for (int u = 0; u < (1 << lod); ++u) {
+            for (int rr = 0; rr < (1 << lod); ++rr) all.push_back({47, 8, lod, u, rr});
+        }
+    }
+    unsigned seed = 7;
+    auto next = [&] { return seed = seed * 1103515245u + 12345u; };
+    TileResidency r(8);
+    for (int frame = 0; frame < 400; ++frame) {
+        // A random cut through the tree as the drawn set.
+        std::vector<TileKey> drawn;
+        std::function<void(TileKey)> cut = [&](TileKey t) {
+            if (t.Lod < 3 && next() % 3 != 0) {
+                for (int k = 0; k < 4; ++k) cut({47, 8, t.Lod + 1, 2 * t.U + k / 2, 2 * t.R + k % 2});
+            } else if (next() % 5 != 0) {  // some of it out of view
+                drawn.push_back(t);
+            }
+        };
+        cut({47, 8, 0, 0, 0});
+        for (std::size_t i : r.Missing(drawn, static_cast<int>(next() % 4))) r.Add(drawn[i]);
+        r.Apply(drawn);
+        std::vector<TileKey> shown;
+        for (const TileKey& k : all) {
+            if (r.IsShown(k)) shown.push_back(k);
+        }
+        for (std::size_t i = 0; i < shown.size(); ++i) {
+            for (std::size_t j = i + 1; j < shown.size(); ++j) {
+                ASSERT_FALSE(OgcCdb::Overlaps(shown[i], shown[j])) << "frame " << frame;
+            }
+        }
+    }
 }

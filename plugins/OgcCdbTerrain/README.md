@@ -79,9 +79,12 @@ Vol 1 §10.6.1; a store built with geoid heights keeps those).
 ## How tiles reach the screen
 
 Each frame the actor gives the runtime the camera (converted to ECEF) and gets the
-tiles that cover the view. New tiles become mesh components with a texture; the
-set on screen switches to the new one only when all of its tiles are uploaded, so
-there are no holes while uploads are spread over frames. Hidden tiles are kept for
+tiles that cover the view. New tiles become mesh components with a texture. The
+screen switches region by region: where new tiles replace shown ones (a tile and its
+children), the switch waits until all the new tiles there are uploaded; a tile over
+ground nothing shows yet (it just came into view) appears as soon as it is uploaded.
+So there are no holes or overlaps while uploads are spread over frames, and turning
+the camera does not wait for the whole view. Hidden tiles are kept for
 reuse and the ones seen longest ago are destroyed. The plain C++ parts of this
 (`OgcCdbGeoFrame.h`, `OgcCdbTileResidency.h`) are unit-tested with the runtime.
 

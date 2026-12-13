@@ -1,8 +1,9 @@
 #pragma once
 // Which tiles the engine holds and shows. The runtime says each frame which
 // tiles cover the view; uploading them to the engine takes time, so this keeps
-// the previous set on screen until every tile of the new set is uploaded
-// (no holes), and drops the hidden tiles that were seen longest ago.
+// shown tiles on screen until the new tiles that overlap them are all uploaded
+// (no holes, no overlaps), region by region, and drops the hidden tiles that
+// were seen longest ago.
 // Plain C++ with no engine types, so it is unit-tested with the runtime.
 #include <algorithm>
 #include <cstddef>
@@ -22,6 +23,17 @@ struct TileKey {
         return Lat == O.Lat && Lon == O.Lon && Lod == O.Lod && U == O.U && R == O.R;
     }
 };
+
+// True if `A` is `B` or covers it at a coarser LOD: the same geocell, and for
+// LOD 0 and finer the quadtree ancestor (U and R halve per LOD); a tile of a
+// negative LOD covers its whole geocell (CDB 1.3 Vol 1 §7.1.2.3).
+inline bool Covers(const TileKey& A, const TileKey& B) {
+    if (A.Lat != B.Lat || A.Lon != B.Lon || A.Lod > B.Lod) return false;
+    if (A.Lod < 0) return true;
+    const int Shift = B.Lod - A.Lod;
+    return (B.U >> Shift) == A.U && (B.R >> Shift) == A.R;
+}
+inline bool Overlaps(const TileKey& A, const TileKey& B) { return Covers(A, B) || Covers(B, A); }
 
 struct TileKeyHash {
     std::size_t operator()(const TileKey& K) const {
@@ -58,15 +70,50 @@ public:
     // Records a tile the engine has uploaded; it stays hidden until Apply() shows it.
     void Add(const TileKey& Key) { Tiles.emplace(Key, Entry{}); }
 
-    // Call once per frame after the uploads. If every drawn tile is uploaded,
-    // shows exactly those; otherwise the shown set stays as it was.
+    // Call once per frame after the uploads. Drawn and shown tiles that overlap
+    // form regions; a region switches to its drawn tiles once all of them are
+    // uploaded, otherwise it keeps its shown tiles. A drawn tile over a region
+    // nothing shows yet appears as soon as it is uploaded, and a shown tile no
+    // drawn tile overlaps (out of view) is hidden.
     Changes Apply(const std::vector<TileKey>& Drawn) {
         ++Frame;
         Changes C;
         const std::unordered_set<TileKey, TileKeyHash> Wanted(Drawn.begin(), Drawn.end());
-        C.Switched = std::all_of(Drawn.begin(), Drawn.end(), [&](const TileKey& K) { return Tiles.count(K) > 0; });
+
+        // Regions: union-find over the drawn and the shown tiles, joined where they overlap.
+        std::vector<TileKey> Nodes(Wanted.begin(), Wanted.end());
+        const std::size_t DrawnCount = Nodes.size();
+        for (const auto& [Key, E] : Tiles) {
+            if (E.Visible && !Wanted.count(Key)) Nodes.push_back(Key);
+        }
+        std::vector<std::size_t> Parent(Nodes.size());
+        for (std::size_t i = 0; i < Parent.size(); ++i) Parent[i] = i;
+        auto FindRoot = [&](std::size_t i) {
+            while (Parent[i] != i) i = Parent[i] = Parent[Parent[i]];
+            return i;
+        };
+        for (std::size_t i = 0; i < DrawnCount; ++i) {
+            for (std::size_t j = DrawnCount; j < Nodes.size(); ++j) {
+                if (Overlaps(Nodes[i], Nodes[j])) Parent[FindRoot(i)] = FindRoot(j);
+            }
+        }
+        // A region is ready when every drawn tile in it is uploaded.
+        std::vector<char> Ready(Nodes.size(), 1);
+        for (std::size_t i = 0; i < DrawnCount; ++i) {
+            if (!Tiles.count(Nodes[i])) Ready[FindRoot(i)] = 0;
+        }
+        std::unordered_map<TileKey, bool, TileKeyHash> ShowNow;
+        C.Switched = true;
+        for (std::size_t i = 0; i < Nodes.size(); ++i) {
+            const bool IsDrawn = i < DrawnCount;
+            const bool RegionReady = Ready[FindRoot(i)] != 0;
+            if (IsDrawn && !RegionReady) C.Switched = false;
+            ShowNow[Nodes[i]] = IsDrawn == RegionReady;  // drawn tiles of ready regions, shown tiles of waiting ones
+        }
+
         for (auto& [Key, E] : Tiles) {
-            const bool Show = C.Switched ? Wanted.count(Key) > 0 : E.Visible;
+            const auto It = ShowNow.find(Key);
+            const bool Show = It != ShowNow.end() && It->second;
             if (Show && !E.Visible) C.Show.push_back(Key);
             if (!Show && E.Visible) C.Hide.push_back(Key);
             E.Visible = Show;
