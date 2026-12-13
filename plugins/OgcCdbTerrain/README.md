@@ -49,7 +49,7 @@ Status: first version. Linux and Windows (x64).
 | Tile Budget MB | 768 | Memory of built tiles inside the runtime. |
 | Collision | off | Collision for tiles (walking, traces). |
 | Tile Material | | Needs a texture parameter named **Texture Parameter Name** (default `Imagery`). Empty: the editor makes a plain one; a packaged game needs one set. |
-| Reverse Winding | on | Turn off if the terrain shows only from below. |
+| Reverse Winding | off | Turn on if the terrain shows only from below. |
 | Update In Editor | on | Stream for the editor viewport camera when not playing. |
 
 `Status` in the details panel (and on screen while playing) shows tiles drawn,

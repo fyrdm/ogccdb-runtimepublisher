@@ -86,9 +86,12 @@ public:
 	UPROPERTY(EditAnywhere, Category = "CDB|Look")
 	FName TextureParameterName = TEXT("Imagery");
 
-	/** Triangle order. Turn off if the terrain shows only from below. */
+	/** Reverses the triangle order. Off: the runtime's counter-clockwise (seen from
+	 *  above, east-north-up) triangles become clockwise in the engine's mirrored
+	 *  frame (Y south), which the engine draws as front faces. Turn on if the terrain
+	 *  shows only from below. */
 	UPROPERTY(EditAnywhere, Category = "CDB|Look", AdvancedDisplay)
-	bool bReverseWinding = true;
+	bool bReverseWinding = false;
 
 	/** Stream tiles for the editor viewport camera when not playing. */
 	UPROPERTY(EditAnywhere, Category = "CDB")
