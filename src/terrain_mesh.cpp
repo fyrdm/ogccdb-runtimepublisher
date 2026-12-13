@@ -10,25 +10,48 @@
 
 namespace ogccdb::runtime {
 
-double sample_height(const cdb13::ElevationTile& elevation, double lat, double lon) {
+namespace {
+
+// Bilinear height inside one tile's posts, clamped to them (no neighbours).
+double sample_own(const cdb13::ElevationTile& elevation, double lat, double lon) {
+    return sample_height(elevation, lat, lon, {});
+}
+
+}  // namespace
+
+double sample_height(const cdb13::ElevationTile& elevation, double lat, double lon, const ElevationEdges& edges) {
     const int n = cdb13::raster_size(elevation.tile.lod);
     if (n <= 0 || elevation.elevation.size() != static_cast<std::size_t>(n) * n) return 0.0;
     const GeoExtent e = cdb13::extent(elevation.tile);
-    // CDB 1.3 Vol 1 §10.6.1: post (i, j) at (west + i * dx, north - j * dy).
+    // CDB 1.3 Vol 1 §10.6.1: post (i, j) at (west + i * dx, north - j * dy), i, j < n.
+    // Column i = n and row j = n lie on the east and south edges and belong to the
+    // neighbours; without one, they repeat the last post (a flat strip).
     const double dx = (e.east - e.west) / n, dy = (e.north - e.south) / n;
-    const double x = std::clamp((lon - e.west) / dx, 0.0, static_cast<double>(n - 1));
-    const double y = std::clamp((e.north - lat) / dy, 0.0, static_cast<double>(n - 1));
-    const int i0 = static_cast<int>(std::floor(x)), j0 = static_cast<int>(std::floor(y));
-    const int i1 = std::min(i0 + 1, n - 1), j1 = std::min(j0 + 1, n - 1);
+    const double x = std::clamp((lon - e.west) / dx, 0.0, static_cast<double>(n));
+    const double y = std::clamp((e.north - lat) / dy, 0.0, static_cast<double>(n));
+    const int i0 = std::min(static_cast<int>(std::floor(x)), n - 1);
+    const int j0 = std::min(static_cast<int>(std::floor(y)), n - 1);
+    const int i1 = i0 + 1, j1 = j0 + 1;
     const double fx = x - i0, fy = y - j0;
-    auto at = [&](int i, int j) { return static_cast<double>(elevation.elevation[static_cast<std::size_t>(j) * n + i]); };
+    auto at = [&](int i, int j) -> double {
+        if (i < n && j < n) return elevation.elevation[static_cast<std::size_t>(j) * n + i];
+        const double plat = e.north - j * dy, plon = e.west + i * dx;
+        // The south-east corner post falls back to the east, then the south neighbour,
+        // so it matches what those neighbours draw there.
+        const cdb13::ElevationTile* other =
+            i < n ? edges.south
+                  : j < n ? edges.east
+                          : edges.south_east ? edges.south_east : edges.east ? edges.east : edges.south;
+        if (other && other != &elevation) return sample_own(*other, plat, plon);
+        return elevation.elevation[static_cast<std::size_t>(std::min(j, n - 1)) * n + std::min(i, n - 1)];
+    };
     const double top = at(i0, j0) * (1.0 - fx) + at(i1, j0) * fx;
     const double bottom = at(i0, j1) * (1.0 - fx) + at(i1, j1) * fx;
     return top * (1.0 - fy) + bottom * fy;
 }
 
 TerrainMesh build_terrain_mesh(const cdb13::TileAddress& tile, const cdb13::ElevationTile* elevation,
-                               const MeshOptions& options) {
+                               const MeshOptions& options, const ElevationEdges& edges) {
     if (!cdb13::is_valid(tile)) throw std::invalid_argument("build_terrain_mesh: invalid tile address");
     if (options.resolution < 1) throw std::invalid_argument("build_terrain_mesh: resolution must be >= 1");
     if (elevation && !covers(elevation->tile, tile)) {
@@ -50,7 +73,7 @@ TerrainMesh build_terrain_mesh(const cdb13::TileAddress& tile, const cdb13::Elev
         const double lat = e.north - (e.north - e.south) * j / res;
         for (int i = 0; i < side; ++i) {
             const double lon = e.west + (e.east - e.west) * i / res;
-            const double height = elevation ? sample_height(*elevation, lat, lon) : 0.0;
+            const double height = elevation ? sample_height(*elevation, lat, lon, edges) : 0.0;
             const std::size_t k = static_cast<std::size_t>(j) * side + i;
             h[k] = height;
             p[k] = geodetic_to_ecef({lat, lon, height});

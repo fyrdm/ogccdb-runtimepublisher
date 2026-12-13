@@ -13,7 +13,7 @@
   rendering, so this is our choice. Default threshold 1.5 px.
 - 2026-11-10 — Elevation posts are corner-aligned (Vol 1 §10.6.1): the strip past the last
   post on the east and south edges belongs to the neighbour tile. Meshes take the nearest
-  post there and hide the small step with skirts.
+  post there and hide the small step with skirts. (Superseded 2026-12-13, below.)
 - 2026-11-10 — `children` of a tile is implemented here (inverse of
   `ogccdb::cdb13::parent_tile`, Vol 1 §7.1.2.3). It is pure addressing and should move to
   ogccdb-core in its next minor release.
@@ -30,3 +30,8 @@
   of the new set is uploaded (uploads are capped per frame), so it never shows holes;
   this mirrors the runtime's own rule that a tile stays drawn until its children are
   ready (2026-11-10 entry above).
+- 2026-12-13 — The strip past the last post on an elevation tile's east and south edges
+  (Vol 1 §10.6.1) is interpolated towards the neighbour tiles' posts on that edge, of
+  whatever LOD covers it, read through the same cache; the flat nearest-post strip is
+  kept only where there is no neighbour (store edge). A step of one post spacing of
+  slope showed as a dark wall in the engine, whose lighting shades the vertical skirt.

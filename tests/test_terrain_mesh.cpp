@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <cmath>
+
 #include "ogccdb/cdb13/lod.hpp"
 #include "ogccdb/runtime/geodesy.hpp"
 #include "ogccdb/runtime/terrain_mesh.hpp"
@@ -28,6 +30,70 @@ TEST(TerrainMesh, SampleHeightFollowsCornerPosts) {
     EXPECT_NEAR(sample_height(e, 47.5, 8.0 + 3.0 / 16), 300.0, 1e-3);
     EXPECT_NEAR(sample_height(e, 47.5, 8.0 + 3.5 / 16), 350.0, 1e-3);
     EXPECT_NEAR(sample_height(e, 47.5, 9.0), 1500.0, 1e-3);  // past the last post: clamped
+}
+
+namespace {
+// Heights of a plane, h = 1000 m per degree east + 300 m per degree north, at the posts of `t`.
+cdb13::ElevationTile plane_elevation(TileAddress t) {
+    const int n = cdb13::raster_size(t.lod);
+    const GeoExtent e = cdb13::extent(t);
+    cdb13::ElevationTile out{t, {}};
+    out.elevation.resize(static_cast<std::size_t>(n) * n);
+    for (int j = 0; j < n; ++j) {
+        for (int i = 0; i < n; ++i) {
+            const double lon = e.west + (e.east - e.west) * i / n, lat = e.north - (e.north - e.south) * j / n;
+            out.elevation[static_cast<std::size_t>(j) * n + i] = static_cast<float>(1000.0 * (lon - 8.0) + 300.0 * (lat - 46.0));
+        }
+    }
+    return out;
+}
+double plane(double lat, double lon) { return 1000.0 * (lon - 8.0) + 300.0 * (lat - 46.0); }
+}  // namespace
+
+TEST(TerrainMesh, SampleHeightTakesTheEdgesFromTheNeighbours) {
+    // Four geocells of 16 x 16 posts; (47, 8) has neighbours east, south and south-east.
+    const auto here = plane_elevation({{47, 8}, -6, 0, 0});
+    const auto east = plane_elevation({{47, 9}, -6, 0, 0});
+    const auto south = plane_elevation({{46, 8}, -6, 0, 0});
+    const auto south_east = plane_elevation({{46, 9}, -6, 0, 0});
+    const ElevationEdges edges{&east, &south, &south_east};
+    const double d = 1.0 / 16;
+    // Inside the posts nothing changes.
+    EXPECT_NEAR(sample_height(here, 47.5, 8.0 + 3.5 * d, edges), plane(47.5, 8.0 + 3.5 * d), 1e-3);
+    // The strip past the last post now reaches the neighbours' posts.
+    EXPECT_NEAR(sample_height(here, 47.5, 9.0, edges), plane(47.5, 9.0), 1e-3);
+    EXPECT_NEAR(sample_height(here, 47.5, 9.0 - 0.5 * d, edges), plane(47.5, 9.0 - 0.5 * d), 1e-3);
+    EXPECT_NEAR(sample_height(here, 47.0, 8.5, edges), plane(47.0, 8.5), 1e-3);
+    EXPECT_NEAR(sample_height(here, 47.0, 9.0, edges), plane(47.0, 9.0), 1e-3);
+    EXPECT_NEAR(sample_height(here, 47.0 + 0.25 * d, 9.0 - 0.25 * d, edges),
+                plane(47.0 + 0.25 * d, 9.0 - 0.25 * d), 1e-3);
+    // Without neighbours the strip is flat at the last post, as before.
+    EXPECT_NEAR(sample_height(here, 47.5, 9.0), plane(47.5, 9.0 - d), 1e-3);
+    // A coarser neighbour works too: its surface at the shared edge.
+    const auto coarse_east = plane_elevation({{47, 9}, -8, 0, 0});
+    EXPECT_NEAR(sample_height(here, 47.5, 9.0, {&coarse_east, nullptr, nullptr}),
+                sample_height(coarse_east, 47.5, 9.0), 1e-3);
+}
+
+TEST(TerrainMesh, NeighbourMeshesMeetWithoutAStep) {
+    const auto west = plane_elevation({{47, 8}, -6, 0, 0});
+    const auto east = plane_elevation({{47, 9}, -6, 0, 0});
+    MeshOptions o;
+    o.resolution = 8;
+    const int side = o.resolution + 1;
+    // The east quarter-tiles (LOD 1) of the west cell and the west ones of the east cell.
+    for (int u = 0; u < 2; ++u) {
+        const TerrainMesh a = build_terrain_mesh({{47, 8}, 1, u, 1}, &west, o, {&east, nullptr, nullptr});
+        const TerrainMesh b = build_terrain_mesh({{47, 9}, 1, u, 0}, &east, o);
+        const TerrainMesh flat = build_terrain_mesh({{47, 8}, 1, u, 1}, &west, o);
+        double worst_before = 0.0;
+        for (int j = 0; j < side; ++j) {
+            const std::size_t ka = static_cast<std::size_t>(j) * side + o.resolution, kb = static_cast<std::size_t>(j) * side;
+            EXPECT_NEAR(a.heights[ka], b.heights[kb], 1e-3) << "row " << j;
+            worst_before = std::max(worst_before, std::abs(static_cast<double>(flat.heights[ka] - b.heights[kb])));
+        }
+        EXPECT_NEAR(worst_before, 1000.0 / 16, 1e-2);  // one post spacing of the slope: the old step
+    }
 }
 
 TEST(TerrainMesh, GridAndSkirt) {

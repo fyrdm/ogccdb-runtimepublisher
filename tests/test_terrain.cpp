@@ -111,3 +111,60 @@ TEST(Terrain, TightBudgetKeepsTheTilesInUse) {
 TEST(Terrain, RejectsAFolderThatIsNotACdb) {
     EXPECT_THROW(Terrain(fs::temp_directory_path() / "ogccdb_runtime_missing"), std::runtime_error);
 }
+
+TEST(Terrain, NeighbourGeocellsMeetWithoutAStep) {
+    // Two geocells side by side, Elevation only, heights of one tilted plane.
+    const auto* test = ::testing::UnitTest::GetInstance()->current_test_info();
+    const fs::path root = fs::temp_directory_path() / (std::string("ogccdb_runtime_test_") + test->name());
+    fs::remove_all(root);
+    {
+        cdb13::Store store = cdb13::Store::create(root);
+        for (const Geocell g : {Geocell{47, 8}, Geocell{47, 9}}) {
+            for (int lod = cdb13::kMinLod; lod <= -5; ++lod) {
+                const int n = cdb13::raster_size(lod);
+                const GeoExtent e = cdb13::extent(TileAddress{g, lod, 0, 0});
+                cdb13::ElevationTile t{{g, lod, 0, 0}, std::vector<float>(static_cast<std::size_t>(n) * n)};
+                for (int j = 0; j < n; ++j) {
+                    for (int i = 0; i < n; ++i) {
+                        const double lon = e.west + (e.east - e.west) * i / n;
+                        t.elevation[static_cast<std::size_t>(j) * n + i] = static_cast<float>(1000.0 * (lon - 8.0));
+                    }
+                }
+                store.write_elevation(t);
+            }
+        }
+    }
+    {
+        TerrainOptions o;
+        o.mesh.resolution = 8;
+        o.worker_threads = 2;
+        o.selection.extra_lods = 0;
+        Terrain terrain(root, o);
+        Camera cam = above(2000);
+        cam.position = geodetic_to_ecef({47.5, 9.0, 300000.0});
+        cam.direction = -ellipsoid_up(47.5, 9.0);
+        cam.up = local_north(47.5, 9.0);
+        for (int i = 0; i < 40; ++i) {
+            terrain.update(cam);
+            terrain.wait_idle();
+        }
+        const auto& draw = terrain.update(cam);
+        const int side = o.mesh.resolution + 1;
+        int pairs = 0;
+        for (const DrawTile& a : draw) {
+            for (const DrawTile& b : draw) {
+                const GeoExtent ea = cdb13::extent(a.tile), eb = cdb13::extent(b.tile);
+                if (a.tile.lod != b.tile.lod || ea.east != eb.west || ea.south != eb.south) continue;
+                ++pairs;
+                for (int j = 0; j < side; ++j) {
+                    const std::size_t ka = static_cast<std::size_t>(j) * side + o.mesh.resolution;
+                    const std::size_t kb = static_cast<std::size_t>(j) * side;
+                    EXPECT_NEAR(a.data->mesh.heights[ka], b.data->mesh.heights[kb], 1e-2) << "row " << j;
+                }
+            }
+        }
+        EXPECT_GE(pairs, 1);
+        EXPECT_EQ(terrain.stats().failed_total, 0u);
+    }
+    fs::remove_all(root);
+}
