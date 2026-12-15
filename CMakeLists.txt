@@ -132,8 +132,8 @@ if(OGCCDB_RUNTIME_BUILD_TESTS)
   gtest_discover_tests(ogccdb_runtime_plugin_tests)
 
   if(OGCCDB_RUNTIME_BUILD_SHARED_C AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    # Loads the shared library the way the engine plugin does (dlopen, local
-    # and deep binding) and streams a store through it.
+    # Loads the shared library the way the engine plugin does (dlmopen into a
+    # new namespace) and streams a store through it.
     add_executable(ogccdb_runtime_shared_tests tests/test_shared_library.cpp)
     target_compile_definitions(ogccdb_runtime_shared_tests PRIVATE
       OGCCDB_RT_SHARED_LIBRARY="$<TARGET_FILE:ogccdb_runtime_c>")

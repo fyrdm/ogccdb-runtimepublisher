@@ -8,8 +8,10 @@
 
 #if PLATFORM_LINUX
 #include <dlfcn.h>
-#ifndef RTLD_DEEPBIND
-#define RTLD_DEEPBIND 0x00008  // glibc value; hidden when _GNU_SOURCE is not set
+#ifndef LM_ID_NEWLM
+// glibc values; hidden when _GNU_SOURCE is not set
+#define LM_ID_NEWLM -1
+extern "C" void* dlmopen(long Lmid, const char* File, int Mode) noexcept;
 #endif
 #endif
 
@@ -57,10 +59,14 @@ const FOgcCdbRuntimeApi* FOgcCdbTerrainModule::GetRuntimeApi()
 	LibraryPath = FPaths::ConvertRelativePathToFull(LibraryPath);
 
 #if PLATFORM_LINUX
-	// Local, deep binding: the library and what it pulls in (the C++ standard
-	// library, GDAL, ...) use their own symbols first, not same-named ones the
-	// process has already loaded.
-	LibraryHandle = dlopen(TCHAR_TO_UTF8(*LibraryPath), RTLD_NOW | RTLD_LOCAL | RTLD_DEEPBIND);
+	// A link-map namespace of its own: the library and everything it pulls in
+	// (the C and C++ standard libraries, GDAL, PROJ, ...) see only each other.
+	// The engine executable exports its own C++ runtime (operator new/delete,
+	// exception handling); in the default namespace the system C++ libraries
+	// bind to parts of it and mix two allocators and two exception ABIs, with
+	// or without RTLD_DEEPBIND. Only C types and runtime-owned memory cross
+	// the C API, so the two namespaces never free each other's memory.
+	LibraryHandle = dlmopen(LM_ID_NEWLM, TCHAR_TO_UTF8(*LibraryPath), RTLD_NOW | RTLD_LOCAL);
 	if (!LibraryHandle)
 	{
 		const char* Error = dlerror();

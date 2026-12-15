@@ -1,5 +1,5 @@
-// Loads ogccdb_runtime_c the way the engine plugin does: dlopen with local and
-// deep binding, functions looked up by name. Checks that only the C API is
+// Loads ogccdb_runtime_c the way the engine plugin does: dlmopen into a new
+// link-map namespace, functions looked up by name. Checks that only the C API is
 // exported and that a store streams through it.
 #include <dlfcn.h>
 #include <gtest/gtest.h>
@@ -20,7 +20,7 @@ using namespace ogccdb;
 namespace {
 
 struct Library {
-    void* handle = dlopen(OGCCDB_RT_SHARED_LIBRARY, RTLD_NOW | RTLD_LOCAL | RTLD_DEEPBIND);
+    void* handle = dlmopen(LM_ID_NEWLM, OGCCDB_RT_SHARED_LIBRARY, RTLD_NOW | RTLD_LOCAL);
     ~Library() {
         if (handle) dlclose(handle);
     }

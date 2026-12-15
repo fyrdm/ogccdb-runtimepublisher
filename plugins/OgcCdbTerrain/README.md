@@ -92,9 +92,9 @@ reuse and the ones seen longest ago are destroyed. The plain C++ parts of this
 
 Linux: the module loads `Source/ThirdParty/OgcCdbRuntime/lib/libogccdb_runtime_c.so`
 from the plugin folder (override with the environment variable
-`OGCCDB_RUNTIME_LIBRARY`) with local and deep binding, so the runtime, the C++
-standard library it was built with and GDAL keep their own symbols apart from the
-engine's. GDAL and pugixml come from the system, as for the other ogccdb programs.
+`OGCCDB_RUNTIME_LIBRARY`) into a link-map namespace of its own (`dlmopen`), so the
+runtime, the C and C++ standard libraries and GDAL keep their own symbols apart from
+the engine's, which exports its own C++ runtime. GDAL and pugixml come from the system, as for the other ogccdb programs.
 
 Windows: it loads `Source/ThirdParty/OgcCdbRuntime/bin/ogccdb_runtime_c.dll` with that
 folder on the DLL search path, and points GDAL at the `gdalplugins` folder there.

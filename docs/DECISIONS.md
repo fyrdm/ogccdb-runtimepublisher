@@ -22,6 +22,7 @@
   The engine plugin loads it with `dlopen(RTLD_LOCAL | RTLD_DEEPBIND)`, so the runtime's
   C++ standard library and GDAL never resolve to same-named symbols in the engine
   process, whose C++ standard library and bundled third-party code can differ.
+  (Superseded 2026-12-15, below.)
 - 2026-12-11 — Engine world frame: local east-north-up at an origin (default: centre of
   the store's extent), X east, Y south, Z up, centimetres, earth curvature kept. Tiles
   are components placed at their double-precision centre with float vertex offsets.
@@ -39,3 +40,11 @@
   tiles that overlap (one covers the other) form a region, which switches once its drawn
   tiles are uploaded. Waiting for the whole set left the screen edges empty while the
   camera moved, since the set changed every frame and never completed.
+- 2026-12-15 — The engine plugin loads the shared library with
+  `dlmopen(LM_ID_NEWLM, RTLD_NOW | RTLD_LOCAL)`: a link-map namespace of its own, with
+  its own C and C++ standard libraries. The engine executable on Linux exports its own
+  C++ runtime (operator new/delete, `__cxa_*`, the personality routine). With plain
+  local binding the runtime's exceptions (rethrown from worker threads) went through
+  that runtime and aborted ("foreign exception"); with `RTLD_DEEPBIND` the system C++
+  library, already loaded and bound to the engine's allocator, and PROJ freed each
+  other's memory at load time. Only C types and runtime-owned memory cross the C API.
