@@ -124,22 +124,14 @@ if(OGCCDB_RUNTIME_BUILD_TESTS)
   )
   gtest_discover_tests(ogccdb_runtime_tests)
 
-  # Pure helpers of the engine plugin (no engine headers needed).
-  add_executable(ogccdb_runtime_plugin_tests tests/test_plugin_helpers.cpp)
-  target_include_directories(ogccdb_runtime_plugin_tests PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/plugins/OgcCdbTerrain/Source/OgcCdbTerrain/Private)
-  target_link_libraries(ogccdb_runtime_plugin_tests PRIVATE ogccdb::runtime GTest::gtest_main)
-  gtest_discover_tests(ogccdb_runtime_plugin_tests)
-
   if(OGCCDB_RUNTIME_BUILD_SHARED_C AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    # Loads the shared library the way the engine plugin does (dlmopen into a
+    # Loads the shared library the way an engine plugin does (dlmopen into a
     # new namespace) and streams a store through it.
     add_executable(ogccdb_runtime_shared_tests tests/test_shared_library.cpp)
     target_compile_definitions(ogccdb_runtime_shared_tests PRIVATE
       OGCCDB_RT_SHARED_LIBRARY="$<TARGET_FILE:ogccdb_runtime_c>")
     target_link_libraries(ogccdb_runtime_shared_tests PRIVATE ogccdb::core GTest::gtest_main ${CMAKE_DL_LIBS})
-    target_include_directories(ogccdb_runtime_shared_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
-      ${CMAKE_CURRENT_SOURCE_DIR}/plugins/OgcCdbTerrain/Source/OgcCdbTerrain/Private)
+    target_include_directories(ogccdb_runtime_shared_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_dependencies(ogccdb_runtime_shared_tests ogccdb_runtime_c)
     gtest_discover_tests(ogccdb_runtime_shared_tests)
   endif()
