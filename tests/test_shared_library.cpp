@@ -1,4 +1,4 @@
-// Loads ogccdb_runtime_c the way the engine plugin does: dlmopen into a new
+// Loads ogccdb_runtime_c the way an engine plugin does: dlmopen into a new
 // link-map namespace, functions looked up by name. Checks that only the C API is
 // exported and that a store streams through it.
 #include <dlfcn.h>
@@ -11,7 +11,6 @@
 
 #include "ogccdb/cdb13/lod.hpp"
 #include "ogccdb/cdb13/store.hpp"
-#include "OgcCdbGeoFrame.h"
 #include "ogccdb/runtime/ogccdb_runtime.h"
 
 namespace fs = std::filesystem;
@@ -124,57 +123,5 @@ TEST(SharedLibrary, StreamsAStore) {
     EXPECT_GE(finest, -6);
     ogccdb_rt_tile none{};
     EXPECT_EQ(get_tile(t, drawn, &none), -1);
-    close(t);
-}
-
-// The plugin's path: a camera given in engine coordinates (origin at the store
-// centre, X east, Y south, Z up, centimetres), converted with GeoFrame, sees
-// the store, and the tiles come back below it, around the origin.
-TEST(SharedLibrary, EngineFrameCameraSeesTheStore) {
-    Library lib;
-    ASSERT_NE(lib.handle, nullptr) << dlerror();
-    const auto open = lib.get<decltype(&ogccdb_rt_open)>("ogccdb_rt_open");
-    const auto close = lib.get<decltype(&ogccdb_rt_close)>("ogccdb_rt_close");
-    const auto update = lib.get<decltype(&ogccdb_rt_update)>("ogccdb_rt_update");
-    const auto get_tile = lib.get<decltype(&ogccdb_rt_get_tile)>("ogccdb_rt_get_tile");
-    const auto wait_idle = lib.get<decltype(&ogccdb_rt_wait_idle)>("ogccdb_rt_wait_idle");
-
-    ogccdb_rt_terrain* t = open(make_store().string().c_str(), nullptr);
-    ASSERT_NE(t, nullptr);
-    const OgcCdb::GeoFrame frame = OgcCdb::GeoFrame::At(47.5, 8.5, 0.0);
-
-    // 40 km up, looking straight down, screen-up to the north (-Y).
-    const double eye[3] = {0.0, 0.0, 4.0e6}, forward[3] = {0.0, 0.0, -1.0}, up[3] = {0.0, -1.0, 0.0};
-    ogccdb_rt_camera cam{};
-    frame.PositionToEcef(eye, cam.position);
-    frame.DirectionToEcef(forward, cam.direction);
-    frame.DirectionToEcef(up, cam.up);
-    cam.fov_y = 1.0;
-    cam.aspect = 16.0 / 9.0;
-    cam.viewport_height = 1080;
-    cam.near_plane = 1.0;
-    cam.far_plane = 2.0e7;
-
-    int drawn = 0;
-    for (int frame_no = 0; frame_no < 20; ++frame_no) {
-        drawn = update(t, &cam);
-        wait_idle(t);
-    }
-    ASSERT_GT(drawn, 0);
-    for (int i = 0; i < drawn; ++i) {
-        ogccdb_rt_tile tile{};
-        ASSERT_EQ(get_tile(t, i, &tile), 0);
-        double c[3];
-        frame.PositionToEngine(tile.center, c);
-        // Within the geocell (about 75 km x 111 km around the origin), below the eye.
-        EXPECT_LT(std::abs(c[0]), 4.0e6);
-        EXPECT_LT(std::abs(c[1]), 5.6e6);
-        EXPECT_LT(c[2], 0.0 + 1.0);
-        // The tile's up direction is nearly engine +Z.
-        const double tile_up[3] = {tile.up[0], tile.up[1], tile.up[2]};
-        double u[3];
-        frame.DirectionToEngine(tile_up, u);
-        EXPECT_GT(u[2], 0.99);
-    }
     close(t);
 }

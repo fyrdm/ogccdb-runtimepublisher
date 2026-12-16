@@ -80,13 +80,11 @@ ogccdb-core must then be built with `-DCMAKE_POSITION_INDEPENDENT_CODE=ON`.
 
 ## Engine plugin
 
-`plugins/OgcCdbTerrain` is a plugin for a C++ game engine (engine 5.x, `.uplugin`): a
-**CDB Terrain** actor that streams the store around the editor or play camera, built on
-the shared library. `scripts/stage-engine-plugin.sh <project folder>` builds the library
-and copies the plugin into a project. See [its README](plugins/OgcCdbTerrain/README.md).
+The game-engine plugin that streams a store through the shared library lives in a
+repository of its own since 2026-12-16, with its full history.
 
 ## Status
 
 0.1: Elevation (primary terrain) and Imagery (one component). Consumers:
-[ogccdb-viewer](https://github.com/fyrdm/ogccdb-viewer) and the engine plugin above (first
+[ogccdb-viewer](https://github.com/fyrdm/ogccdb-viewer) and the engine plugin (first
 version). Next: Imagery components and Vstlm, texture mipmaps.
