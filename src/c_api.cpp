@@ -1,5 +1,7 @@
 #include "ogccdb/runtime/ogccdb_runtime.h"
 
+#include <cpl_conv.h>
+
 #include <exception>
 #include <string>
 
@@ -142,6 +144,10 @@ void ogccdb_rt_get_stats(const ogccdb_rt_terrain* t, ogccdb_rt_stats* out) {
 
 void ogccdb_rt_wait_idle(const ogccdb_rt_terrain* t) {
     if (t) t->terrain->wait_idle();
+}
+
+void ogccdb_rt_set_option(const char* key, const char* value) {
+    if (key) CPLSetConfigOption(key, value);
 }
 
 int ogccdb_rt_extent(const ogccdb_rt_terrain* t, double* south, double* west, double* north, double* east) {

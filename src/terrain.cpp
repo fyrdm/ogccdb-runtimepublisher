@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <exception>
 #include <future>
@@ -162,13 +163,42 @@ struct Terrain::Impl {
         tile->tile = t;
         tile->elevation_source = index.elevation_source(t);
         tile->imagery_source = index.imagery_source(t);
+        auto load_elevation = [&](const TileAddress& source) {
+            return elevation_cache.get(source, [&](const TileAddress& a) { return cdb13::read_elevation_tile(root, a); });
+        };
         std::shared_ptr<const cdb13::ElevationTile> elevation;
+        ElevationEdges edges;
+        std::shared_ptr<const cdb13::ElevationTile> east, south, south_east;
         if (tile->elevation_source) {
-            elevation = elevation_cache.get(*tile->elevation_source, [&](const TileAddress& a) {
-                return cdb13::read_elevation_tile(root, a);
-            });
+            elevation = load_elevation(*tile->elevation_source);
+            // A render tile on the east or south edge of its elevation tile needs the
+            // neighbours' posts on that edge (CDB 1.3 Vol 1 §10.6.1), so both sides meet.
+            const GeoExtent te = cdb13::extent(t);
+            const GeoExtent se = cdb13::extent(*tile->elevation_source);
+            const double tol = 1e-9 * (se.east - se.west);
+            const bool on_east = std::abs(te.east - se.east) <= tol;
+            const bool on_south = std::abs(te.south - se.south) <= tol;
+            const int lod = tile->elevation_source->lod;
+            const double half_x = (se.east - se.west) / cdb13::raster_size(lod) / 2.0;
+            const double half_y = (se.north - se.south) / cdb13::raster_size(lod) / 2.0;
+            auto source_at = [&](double lat, double lon) -> std::shared_ptr<const cdb13::ElevationTile> {
+                const std::optional<TileAddress> there = cdb13::tile_from_latlon(lat, lon, lod);
+                if (!there) return nullptr;
+                const std::optional<TileAddress> s = index.elevation_source(*there);
+                if (!s || *s == *tile->elevation_source) return nullptr;
+                try {
+                    return load_elevation(*s);
+                } catch (const std::exception&) {
+                    return nullptr;  // the edge falls back to the nearest post
+                }
+            };
+            const double mid_lat = (te.south + te.north) / 2.0, mid_lon = (te.west + te.east) / 2.0;
+            if (on_east) east = source_at(mid_lat, se.east + half_x);
+            if (on_south) south = source_at(se.south - half_y, mid_lon);
+            if (on_east && on_south) south_east = source_at(se.south - half_y, se.east + half_x);
+            edges = {east.get(), south.get(), south_east.get()};
         }
-        tile->mesh = build_terrain_mesh(t, elevation.get(), options.mesh);
+        tile->mesh = build_terrain_mesh(t, elevation.get(), options.mesh, edges);
         if (tile->imagery_source) {
             const cdb13::ImageryComponent c = options.imagery;
             auto imagery = imagery_cache.get(*tile->imagery_source, [&](const TileAddress& a) {

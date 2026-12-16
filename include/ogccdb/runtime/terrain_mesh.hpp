@@ -44,19 +44,33 @@ struct MeshOptions {
     double skirt_min = 5.0;
 };
 
+/// Elevation tiles past the east edge, the south edge and the south-east corner
+/// of an elevation tile, of any LOD; null where there is none. Posts sit on the
+/// grid corners (CDB 1.3 Vol 1 §10.6.1), so a tile has no post on its own east
+/// and south edges: those belong to these neighbours.
+struct ElevationEdges {
+    const cdb13::ElevationTile* east = nullptr;
+    const cdb13::ElevationTile* south = nullptr;
+    const cdb13::ElevationTile* south_east = nullptr;
+};
+
 /// Height at (lat, lon) from `elevation`, by bilinear interpolation between its
 /// posts. Posts sit on the tile grid corners, post (0, 0) on the north-west
-/// corner (CDB 1.3 Vol 1 §10.6.1), so the strip along the east and south edges
-/// past the last post takes the nearest post (the neighbour tile owns those edges).
-/// Positions outside the tile are clamped to it.
-double sample_height(const cdb13::ElevationTile& elevation, double lat, double lon);
+/// corner (CDB 1.3 Vol 1 §10.6.1). In the strip along the east and south edges
+/// past the last post, the heights on the edge itself come from `edges` (the
+/// neighbour tiles that own them), or from the nearest post where `edges` has
+/// none. Positions outside the tile are clamped to it.
+double sample_height(const cdb13::ElevationTile& elevation, double lat, double lon,
+                     const ElevationEdges& edges = {});
 
 /// Mesh of the render tile `tile`, with heights from `elevation`, which must
-/// be `tile` or a tile covering it; heights are 0 without it.
+/// be `tile` or a tile covering it; heights are 0 without it. `edges` are the
+/// neighbours of `elevation` (see sample_height()), so that tiles on both sides
+/// of an elevation tile's east or south edge meet without a step.
 /// Throws std::invalid_argument for an invalid tile, a resolution below 1,
 /// or an elevation tile that does not cover `tile`.
 TerrainMesh build_terrain_mesh(const cdb13::TileAddress& tile, const cdb13::ElevationTile* elevation,
-                               const MeshOptions& options = {});
+                               const MeshOptions& options = {}, const ElevationEdges& edges = {});
 
 /// Texture of the render tile `tile`: the part of `imagery` (which must be
 /// `tile` or a tile covering it) over `tile`, as RGB; gray-scale is expanded.
