@@ -21,8 +21,8 @@ endif()
 
 include(GNUInstallDirs)
 
-# While ogccdb-core is 0.x, a minor release may change its API: 0.4 accepts 0.4.z only.
-find_package(ogccdb-core 0.4 CONFIG REQUIRED)
+# While ogccdb-core is 0.x, a minor release may change its API: 0.5 accepts 0.5.z only.
+find_package(ogccdb-core 0.5 CONFIG REQUIRED)
 find_package(Threads REQUIRED)
 
 add_library(ogccdb_runtime

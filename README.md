@@ -25,7 +25,7 @@ for engine plugins and other languages. MIT licence.
 
 ## Build
 
-Needs an installed ogccdb-core 0.4 (`cmake --install` of ogccdb-core to a prefix).
+Needs an installed ogccdb-core 0.5 (`cmake --install` of ogccdb-core to a prefix).
 
 ```bash
 cmake -B build -S . -G Ninja -DCMAKE_PREFIX_PATH=$HOME/ogccdb-prefix
