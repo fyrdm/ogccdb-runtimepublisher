@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cmath>
 #include <filesystem>
 
@@ -185,4 +186,26 @@ TEST(Models, StoreWithoutVectorsHasNoModels) {
     ModelLayer layer(root);
     EXPECT_FALSE(layer.has_models());
     EXPECT_TRUE(layer.update(camera_near(0), {}).empty());
+}
+
+TEST(ModelMesh, BlackFacesGetANeutralColour) {
+    // A face whose packed colour is black (it colours from a palette or a texture)
+    // must not come out black.
+    openflight::Model m;
+    for (const auto& xy : {std::array<double, 2>{0, 0}, {1, 0}, {0, 1}}) {
+        openflight::Vertex v;
+        v.x = xy[0];
+        v.y = xy[1];
+        m.vertices.push_back(v);
+    }
+    openflight::Node obj;
+    obj.kind = openflight::Node::Kind::object;
+    openflight::Face f;
+    f.vertices = {0, 1, 2};
+    f.color = {0, 0, 0, 255};
+    obj.faces = {f};
+    m.nodes = {obj};
+    const ModelMesh mesh = build_model_mesh(m);
+    ASSERT_EQ(mesh.indices.size(), 3u);
+    EXPECT_GT(int(mesh.colors[0]) + mesh.colors[1] + mesh.colors[2], 300);
 }
