@@ -5,8 +5,8 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdlib>
-#include <deque>
 #include <exception>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -14,14 +14,17 @@
 #include <unordered_map>
 #include <variant>
 
+#include "ogccdb/cdb13/lights.hpp"
 #include "ogccdb/cdb13/lod.hpp"
 #include "ogccdb/cdb13/model_archive.hpp"
 #include "ogccdb/cdb13/model_path.hpp"
 #include "ogccdb/cdb13/model_store.hpp"
+#include "ogccdb/cdb13/model_texture.hpp"
 #include "ogccdb/cdb13/store.hpp"
 #include "ogccdb/cdb13/tile_path.hpp"
 #include "ogccdb/cdb13/vector.hpp"
 #include "ogccdb/openflight/openflight.hpp"
+#include "ogccdb/openflight/rgb_image.hpp"
 #include "ogccdb/runtime/geodesy.hpp"
 #include "ogccdb/runtime/tile_tree.hpp"
 
@@ -109,11 +112,16 @@ enum State { kIdle = 0, kLoading = 1, kReady = 2, kFailed = 3 };
 /// A model to load: its key says where it is.
 struct ModelSlot {
     bool geospecific = true;
+    bool tiled_2d = false;    // a T2DModelGeometry tile (dataset 310): `tile` names it
+    Vec3d anchor;             // tiled 2D: where the mesh's origin is (ECEF)
     cdb13::ModelId id;
     cdb13::TileAddress tile;  // archive tile of a geospecific model
     std::atomic<int> state{kIdle};
-    std::shared_ptr<const ModelMesh> mesh;  // set before state becomes kReady
+    std::shared_ptr<const ModelMesh> mesh;  // std::atomic_load/store; set before state becomes kReady
     std::atomic<std::uint64_t> last_used{0};
+    float size = 10.0f;               // radius estimate (metres) of the first point that named it
+    std::atomic<int> detail{0};       // pixel bucket the mesh is (being) built for
+    std::atomic<bool> upgrading{false};
 };
 
 struct Point {
@@ -121,12 +129,26 @@ struct Point {
     Vec3d position;
     std::array<float, 9> axes{};
     float scale = 1.0f;
+    float size = 10.0f;  // bounding radius estimate in metres, scale included
     std::shared_ptr<ModelSlot> model;
+};
+
+// Pixel bucket of a model `pixels` wide on screen: a power of two, 16 to 2048.
+int detail_bucket(double pixels) {
+    int b = 16;
+    while (b < 2048 && b < pixels) b *= 2;
+    return b;
+}
+
+struct LightPoint {
+    double lat = 0, lon = 0;
+    LightInstance light;  // all but the distance
 };
 
 struct PointTile {
     std::atomic<int> state{kIdle};
     std::vector<Point> points;
+    std::vector<LightPoint> lights;
 };
 
 struct ComponentIndex {
@@ -134,6 +156,7 @@ struct ComponentIndex {
     TileSet tiles;  // tiles that hold a point file
     TileSet tree;   // those and their ancestors
     bool geotypical_default = false;
+    bool lights = false;  // a light point component: points are lights, not models
 };
 
 struct TileKey {
@@ -150,6 +173,29 @@ struct Job {
     std::function<void()> run;
 };
 
+// Halves an image (2 x 2 average) until no side is over `max_size`.
+std::shared_ptr<const MeshTexture> fit(openflight::RgbImage img, int max_size) {
+    while ((img.width > max_size || img.height > max_size) && img.width > 1 && img.height > 1) {
+        openflight::RgbImage half;
+        half.width = img.width / 2;
+        half.height = img.height / 2;
+        half.channels = img.channels;
+        half.rgba.resize(std::size_t(half.width) * std::size_t(half.height) * 4);
+        for (int y = 0; y < half.height; ++y)
+            for (int x = 0; x < half.width; ++x)
+                for (int k = 0; k < 4; ++k) {
+                    auto at = [&](int xx, int yy) {
+                        return int(img.rgba[(std::size_t(yy) * std::size_t(img.width) + std::size_t(xx)) * 4 + std::size_t(k)]);
+                    };
+                    const int sum = at(2 * x, 2 * y) + at(2 * x + 1, 2 * y) + at(2 * x, 2 * y + 1) + at(2 * x + 1, 2 * y + 1);
+                    half.rgba[(std::size_t(y) * std::size_t(half.width) + std::size_t(x)) * 4 + std::size_t(k)] =
+                        std::uint8_t((sum + 2) / 4);
+                }
+        img = std::move(half);
+    }
+    return std::make_shared<const MeshTexture>(std::move(img));
+}
+
 }  // namespace
 
 struct ModelLayer::Impl {
@@ -158,20 +204,27 @@ struct ModelLayer::Impl {
     GroundHeight ground;
     ModelLayerOptions options;
     std::vector<ComponentIndex> components;
+    cdb13::LightTypes light_types;
+    std::unordered_map<int, cdb13::LightLook> looks;  // by LTYP, filled on first use (under `m`)
+    TileSet t2d_tiles, t2d_tree;  // tiles with a tiled 2D model file, and their ancestors
+    std::unordered_map<cdb13::TileAddress, std::shared_ptr<ModelSlot>, TileAddressHash> t2d_slots;  // main thread
 
     // Shared with the workers, under `m`.
     mutable std::mutex m;
     mutable std::condition_variable work_cv, idle_cv;
-    std::deque<Job> jobs;
+    std::vector<Job> jobs;  // a heap: the highest priority on top
     std::size_t running = 0;
     bool stop = false;
     std::size_t failed_total = 0;
     std::string last_error;
     std::unordered_map<std::string, std::shared_ptr<ModelSlot>> slots;
+    // Decoded textures, kept while a mesh holds them (file + "|" + member).
+    std::unordered_map<std::string, std::weak_ptr<const MeshTexture>> textures;
 
     // Main thread only.
     std::unordered_map<TileKey, std::shared_ptr<PointTile>, TileKeyHash> point_tiles;
     std::vector<ModelInstance> instances;
+    std::vector<LightInstance> light_list;
     std::uint64_t frame = 0;
     ModelStats last_stats;
     std::vector<std::thread> workers;
@@ -194,10 +247,13 @@ struct ModelLayer::Impl {
     }
 
     // ---- jobs ----
+    static bool by_priority(const Job& a, const Job& b) { return a.priority < b.priority; }
+
     void enqueue(double priority, std::function<void()> run) {
         {
             std::lock_guard<std::mutex> lock(m);
             jobs.push_back({priority, std::move(run)});
+            std::push_heap(jobs.begin(), jobs.end(), by_priority);
         }
         work_cv.notify_one();
     }
@@ -207,10 +263,9 @@ struct ModelLayer::Impl {
         for (;;) {
             work_cv.wait(lock, [&] { return stop || !jobs.empty(); });
             if (stop) return;
-            auto best = std::max_element(jobs.begin(), jobs.end(),
-                                         [](const Job& a, const Job& b) { return a.priority < b.priority; });
-            Job job = std::move(*best);
-            jobs.erase(best);
+            std::pop_heap(jobs.begin(), jobs.end(), by_priority);
+            Job job = std::move(jobs.back());
+            jobs.pop_back();
             ++running;
             lock.unlock();
             job.run();
@@ -221,10 +276,37 @@ struct ModelLayer::Impl {
     }
 
     // ---- loading ----
+    /// Loads the texture a palette path names, relative to `model_dir`, once
+    /// for all the models that use it (CDB 1.3 Vol 6 §6.13.4).
+    std::shared_ptr<const MeshTexture> texture(const fs::path& model_dir, const std::string& path, int max_size) {
+        const auto where = cdb13::locate_model_texture(root, model_dir, path);
+        if (!where) return nullptr;
+        const std::string key = where->file.string() + "|" + where->member + "|" + std::to_string(max_size);
+        {
+            std::lock_guard<std::mutex> lock(m);
+            if (auto hit = textures[key].lock()) return hit;
+        }
+        try {
+            auto img = fit(openflight::decode_rgb_image(cdb13::read_model_texture(*where), key), max_size);
+            std::lock_guard<std::mutex> lock(m);
+            auto& cached = textures[key];
+            if (auto other = cached.lock()) return other;  // another worker was faster
+            cached = img;
+            return img;
+        } catch (const std::exception&) {
+            return nullptr;
+        }
+    }
+
     void load_model(const std::shared_ptr<ModelSlot>& s) {
         try {
             openflight::Model model;
             ExternalLoader external;
+            fs::path model_dir;
+            if (s->tiled_2d) {
+                load_tiled_2d(s);
+                return;
+            }
             if (s->geospecific) {
                 // CDB 1.3 Vol 1 §10.8.1: the geometry archive of the tile at the model's LOD.
                 cdb13::TileFile f;
@@ -232,6 +314,7 @@ struct ModelLayer::Impl {
                 f.dataset = cdb13::kGSModelGeometry;
                 f.extension = "zip";
                 const fs::path archive = root / cdb13::relative_path(f);
+                model_dir = archive.parent_path();
                 f.extension = "flt";
                 const std::string member = cdb13::gsmodel_file_name(f, s->id);
                 model = openflight::read_openflight(cdb13::read_model_archive_member(archive, member), member);
@@ -240,21 +323,114 @@ struct ModelLayer::Impl {
                 if (!path) throw std::runtime_error("model " + s->id.modl + " is not in the GTModel library");
                 model = openflight::read_openflight(*path);
                 const fs::path dir = path->parent_path();
+                model_dir = dir;
                 external = [dir](const std::string& p) -> std::optional<openflight::Model> {
-                    std::string q = p;
-                    std::replace(q.begin(), q.end(), '\\', '/');
                     try {
-                        return openflight::read_openflight(dir / q);
+                        return openflight::read_openflight(dir / p);
                     } catch (const std::exception&) {
                         return std::nullopt;
                     }
                 };
             }
-            s->mesh = std::make_shared<const ModelMesh>(build_model_mesh(model, external));
+            // Detail for the size the model has on screen: textures no larger than
+            // its pixel bucket, and the coarsest model LOD whose dropped details
+            // stay under about 2 pixels.
+            const int detail = std::max(16, s->detail.load());
+            const int tex_size = std::min(detail, options.max_texture_size);
+            const double metres_per_pixel = 2.0 * double(s->size) / double(detail);
+            const TextureLoader textures = [this, model_dir, tex_size](const std::string& p) {
+                return texture(model_dir, p, tex_size);
+            };
+            // Under 64 pixels a model's textures are baked into its colours: one
+            // draw instead of one per texture.
+            auto mesh = std::make_shared<const ModelMesh>(
+                build_model_mesh(model, external, textures, 2.0 * metres_per_pixel, detail < 64));
+            std::lock_guard<std::mutex> lock(m);
+            std::atomic_store(&s->mesh, std::shared_ptr<const ModelMesh>(std::move(mesh)));
             s->state.store(kReady, std::memory_order_release);
+            s->upgrading.store(false);
         } catch (const std::exception& e) {
-            s->state.store(kFailed, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lock(m);
+                if (!std::atomic_load(&s->mesh)) s->state.store(kFailed, std::memory_order_release);
+                s->upgrading.store(false);
+            }
             fail(e.what());
+        }
+    }
+
+    /// A tiled 2D model (runways, taxiways, aprons): one OpenFlight file per
+    /// tile (CDB 1.3 Vol 1 §10.8.3), laid on the terrain.
+    void load_tiled_2d(const std::shared_ptr<ModelSlot>& s) {
+        cdb13::TileFile f;
+        f.tile = s->tile;
+        f.dataset = cdb13::kT2DModelGeometry;
+        f.extension = "flt";
+        const fs::path path = root / cdb13::relative_path(f);
+        const openflight::Model model = openflight::read_openflight(path);
+        const fs::path dir = path.parent_path();
+        const int tex_size = std::min(512, options.max_texture_size);
+        const TextureLoader textures = [this, dir, tex_size](const std::string& p) { return texture(dir, p, tex_size); };
+        // Markings lie on the same plane as the pavement under them and are
+        // drawn after it, so the face order is kept.
+        ModelMesh mesh = build_model_mesh(model, {}, textures, 0.0, false, true);
+
+        // Vertex X and Y are degrees: longitude and latitude, or (as some stores
+        // write them with a flat-earth header) offsets from the tile's south-west
+        // corner. Z is the height above the terrain (see docs/DECISIONS.md).
+        const cdb13::GeoExtent e = cdb13::extent(s->tile);
+        const double w = e.east - e.west, hgt = e.north - e.south;
+        bool offsets = true;
+        for (std::size_t i = 0; i + 2 < mesh.positions.size(); i += 3) {
+            const double x = mesh.positions[i], y = mesh.positions[i + 1];
+            if (x < -0.01 * w || x > 1.01 * w || y < -0.01 * hgt || y > 1.01 * hgt) offsets = false;
+        }
+        const double clat = (e.south + e.north) / 2, clon = (e.west + e.east) / 2;
+        const auto ground_at = [&](double lat, double lon) {
+            const auto g = ground ? ground(lat, lon) : std::nullopt;
+            return g.value_or(0.0);
+        };
+        s->anchor = geodetic_to_ecef({clat, clon, ground_at(clat, clon)});
+        float radius = 0;
+        for (std::size_t i = 0; i + 2 < mesh.positions.size(); i += 3) {
+            const double lon = offsets ? e.west + mesh.positions[i] : mesh.positions[i];
+            const double lat = offsets ? e.south + mesh.positions[i + 1] : mesh.positions[i + 1];
+            const Vec3d p = geodetic_to_ecef({lat, lon, ground_at(lat, lon) + mesh.positions[i + 2]}) - s->anchor;
+            const Vec3d up = ellipsoid_up(lat, lon);
+            mesh.positions[i] = float(p.x), mesh.positions[i + 1] = float(p.y), mesh.positions[i + 2] = float(p.z);
+            mesh.normals[i] = float(up.x), mesh.normals[i + 1] = float(up.y), mesh.normals[i + 2] = float(up.z);
+            radius = std::max(radius, float(length(p)));
+        }
+        mesh.radius = radius;
+        auto ready = std::make_shared<const ModelMesh>(std::move(mesh));
+        std::lock_guard<std::mutex> lock(m);
+        std::atomic_store(&s->mesh, std::shared_ptr<const ModelMesh>(std::move(ready)));
+        s->state.store(kReady, std::memory_order_release);
+    }
+
+    /// Tiled 2D model tiles to draw: the finest existing tile near the camera
+    /// (a finer tile replaces its coarser parent), coarser ones further away.
+    void select_t2d(const cdb13::TileAddress& tile, std::optional<cdb13::TileAddress> fallback, const Camera& cam,
+                    double far_distance, std::vector<cdb13::TileAddress>& out) const {
+        const cdb13::GeoExtent e = cdb13::extent(tile);
+        const double mid_lat = (e.south + e.north) / 2;
+        const double width = (e.east - e.west) * std::cos(mid_lat * kDegToRad) * 111320.0;
+        const double height = (e.north - e.south) * 110574.0;
+        const double radius = 0.5 * std::hypot(width, height) + 1000.0;
+        const double d_centre = length(centre_of(e) - cam.position);
+        if (d_centre - radius > far_distance) return;
+        if (t2d_tiles.count(tile)) fallback = tile;
+        bool refine = false;
+        if (d_centre < 3.0 * std::max(width, height))
+            for (const cdb13::TileAddress& k : child_tiles(tile))
+                if (t2d_tree.count(k)) refine = true;
+        if (refine) {
+            // A finer tile replaces its coarser parent, as for vector tiles (CDB
+            // 1.3 Vol 1 §10.7.1.6.4; the spec says nothing for tiled 2D models).
+            for (const cdb13::TileAddress& k : child_tiles(tile))
+                if (t2d_tree.count(k)) select_t2d(k, std::nullopt, cam, far_distance, out);
+        } else if (fallback) {
+            out.push_back(*fallback);
         }
     }
 
@@ -264,7 +440,10 @@ struct ModelLayer::Impl {
             const auto t = store->read_vector(tile, c.component);
             if (t && !t->features.empty()) {
                 const Attributes a(*t);
-                if (a.has("MODL")) {
+                if (c.lights) {
+                    out->lights.reserve(t->features.size());
+                    for (std::size_t i = 0; i < t->features.size(); ++i) add_light(*t, a, i, out->lights);
+                } else if (a.has("MODL")) {
                     out->points.reserve(t->features.size());
                     for (std::size_t i = 0; i < t->features.size(); ++i) add_point(*t, a, i, c, out->points);
                 }
@@ -274,6 +453,46 @@ struct ModelLayer::Impl {
             out->state.store(kFailed, std::memory_order_release);
             fail(e.what());
         }
+    }
+
+    cdb13::LightLook look_of(int ltyp) {
+        std::lock_guard<std::mutex> lock(m);
+        const auto it = looks.find(ltyp);
+        if (it != looks.end()) return it->second;
+        return looks[ltyp] = cdb13::light_look(light_types, ltyp);
+    }
+
+    void add_light(const cdb13::VectorTile& t, const Attributes& a, std::size_t i, std::vector<LightPoint>& out) {
+        const cdb13::VectorFeature& f = t.features[i];
+        if (f.points.empty()) return;
+        const cdb13::Position& pos = f.points.front();
+        const cdb13::LightLook look = look_of(int(a.number(i, "LTYP").value_or(0)));
+        LightPoint lp;
+        lp.lat = pos.lat;
+        lp.lon = pos.lon;
+        // Requirement 110: with AHGT the Z is absolute, else above the terrain;
+        // without Z the light sits on the terrain (Requirement 109 text).
+        const bool absolute = t.has_z && a.get(i, "AHGT") && as_bool(*a.get(i, "AHGT"));
+        double h = t.has_z && std::abs(pos.z) < 10000.0 ? pos.z : 0.0;
+        if (!absolute) h += (ground ? ground(pos.lat, pos.lon) : std::nullopt).value_or(0.0);
+        LightInstance& l = lp.light;
+        l.position = geodetic_to_ecef({pos.lat, pos.lon, h});
+        const Vec3d up = ellipsoid_up(pos.lat, pos.lon);
+        l.up = {float(up.x), float(up.y), float(up.z)};
+        // Directional lights shine towards AO1, degrees clockwise from north
+        // (Requirement 109); without AO1 they shine all round.
+        if (look.directional && a.get(i, "AO1") && a.number(i, "AO1")) {
+            const double ao1 = *a.number(i, "AO1") * kDegToRad;
+            const Vec3d dir = local_north(pos.lat, pos.lon) * std::cos(ao1) + local_east(pos.lat, pos.lon) * std::sin(ao1);
+            l.direction = {float(dir.x), float(dir.y), float(dir.z)};
+        }
+        l.color = look.color;
+        l.intensity = look.intensity;
+        l.flash_period = look.flash_period;
+        l.slope_angle = look.slope_angle;
+        // LPH: the light's phase, read as milliseconds into its cycle (see docs/DECISIONS.md).
+        l.phase = float(a.number(i, "LPH").value_or(0.0) / 1000.0);
+        out.push_back(lp);
     }
 
     void add_point(const cdb13::VectorTile& t, const Attributes& a, std::size_t i, const ComponentIndex& c,
@@ -298,7 +517,8 @@ struct ModelLayer::Impl {
         p.lon = pos.lon;
         // Requirement 108: Z is the height above the terrain unless AHGT says it is absolute.
         const bool absolute = t.has_z && a.get(i, "AHGT") && as_bool(*a.get(i, "AHGT"));
-        double h = t.has_z ? pos.z : 0.0;
+        // Some stores fill Z with 99999 for "no value": treated as 0 (see docs/DECISIONS.md).
+        double h = t.has_z && std::abs(pos.z) < 10000.0 ? pos.z : 0.0;
         if (!absolute) {
             const auto g = ground ? ground(pos.lat, pos.lon) : std::nullopt;
             h += g.value_or(0.0);
@@ -313,6 +533,10 @@ struct ModelLayer::Impl {
         const double sx = a.number(i, "SCALx").value_or(1.0), sy = a.number(i, "SCALy").value_or(1.0),
                      sz = a.number(i, "SCALz").value_or(1.0);
         p.scale = float(std::max({std::abs(sx), std::abs(sy), std::abs(sz)}));
+        // Size before the model is loaded: its bounding sphere radius (BSR), else
+        // half its height (HGT), else 10 m (CDB 1.3 Vol 1 §5.7.1.3 attributes).
+        const double bsr = a.number(i, "BSR").value_or(0.0), hgt = a.number(i, "HGT").value_or(0.0);
+        p.size = float((bsr > 0 ? bsr : hgt > 0 ? hgt / 2 : 10.0) * p.scale);
         const Vec3d cols[3] = {x * sx, y * sy, up * sz};
         for (int k = 0; k < 3; ++k)
             p.axes[std::size_t(k * 3 + 0)] = float(cols[k].x), p.axes[std::size_t(k * 3 + 1)] = float(cols[k].y),
@@ -333,12 +557,14 @@ struct ModelLayer::Impl {
                 s.geospecific = true;
                 s.id = id;
                 s.tile = *at;
+                s.size = p.size;
             });
         } else {
             key = "T|" + id.feature_code + "|" + std::to_string(id.fsc) + "|" + id.modl;
             p.model = slot_for(key, [&](ModelSlot& s) {
                 s.geospecific = false;
                 s.id = id;
+                s.size = p.size;
             });
         }
         out.push_back(std::move(p));
@@ -406,6 +632,29 @@ ModelLayer::ModelLayer(const fs::path& cdb_root, GroundHeight ground, ModelLayer
             if (!ci.tiles.empty()) d.components.push_back(std::move(ci));
         }
     }
+    // Light points: the airport and environmental light components of the
+    // GSFeature dataset (CDB 1.3 Vol 1 Table 5-24); they place no models.
+    d.light_types = cdb13::LightTypes::for_store(d.root);
+    for (const int selector1 : {4, 5}) {
+        const cdb13::VectorComponent comp{cdb13::kGSFeature, selector1, cdb13::FeatureKind::point};
+        ComponentIndex ci;
+        ci.component = comp;
+        ci.lights = true;
+        for (const cdb13::TileFile& f : d.store->list_tiles({cdb13::kGSFeature, std::nullopt, std::nullopt})) {
+            if (f.extension != "shp" || f.selector1 != selector1 || f.selector2 != cdb13::feature_selector2(comp.kind))
+                continue;
+            ci.tiles.insert(f.tile);
+            for (std::optional<cdb13::TileAddress> t = f.tile; t; t = cdb13::parent_tile(*t))
+                if (!ci.tree.insert(*t).second) break;
+        }
+        if (!ci.tiles.empty()) d.components.push_back(std::move(ci));
+    }
+    for (const cdb13::TileFile& f : d.store->list_tiles({cdb13::kT2DModelGeometry, std::nullopt, std::nullopt})) {
+        if (f.extension != "flt") continue;
+        d.t2d_tiles.insert(f.tile);
+        for (std::optional<cdb13::TileAddress> t = f.tile; t; t = cdb13::parent_tile(*t))
+            if (!d.t2d_tree.insert(*t).second) break;
+    }
     const int n = std::max(1, options.worker_threads);
     for (int i = 0; i < n; ++i) d.workers.emplace_back([this] { impl_->worker_loop(); });
 }
@@ -419,30 +668,36 @@ ModelLayer::~ModelLayer() {
     for (std::thread& t : impl_->workers) t.join();
 }
 
-bool ModelLayer::has_models() const { return !impl_->components.empty(); }
+bool ModelLayer::has_models() const { return !impl_->components.empty() || !impl_->t2d_tiles.empty(); }
 
 const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const ModelView& view) {
     Impl& d = *impl_;
     ++d.frame;
     d.instances.clear();
+    d.light_list.clear();
     ModelStats& s = d.last_stats;
+    const std::size_t meshes = s.meshes, textures = s.textures;  // counted twice a second, below
     s = {};
 
     std::vector<Impl::Emission> picks;
     for (std::size_t ci = 0; ci < d.components.size(); ++ci) {
-        const bool gt = d.components[ci].geotypical_default;
-        if ((gt && !view.geotypical) || (!gt && !view.geospecific)) continue;
+        const ComponentIndex& c = d.components[ci];
+        if (c.lights ? !view.lights : c.geotypical_default ? !view.geotypical : !view.geospecific) continue;
+        const double range = c.lights ? view.light_distance : view.far_distance;
         // The roots of the tile tree: the coarsest tile of each geocell that holds a tile.
-        for (const cdb13::TileAddress& t : d.components[ci].tree)
-            if (t.lod == cdb13::kMinLod) d.select(ci, t, std::nullopt, camera, view.far_distance, picks);
+        for (const cdb13::TileAddress& t : c.tree)
+            if (t.lod == cdb13::kMinLod) d.select(ci, t, std::nullopt, camera, range, picks);
     }
 
     const Frustum frustum = Frustum::from_matrix(camera.projection() * camera.view());
     struct Wanted {
         double distance;
         std::shared_ptr<ModelSlot> slot;
+        int detail;
     };
-    std::vector<Wanted> to_load;
+    // Pixels per metre at 1 m distance.
+    const double pixel_scale = camera.viewport_height / (2.0 * std::tan(camera.fov_y / 2.0));
+    std::vector<Wanted> to_load, upgrades;
     std::size_t new_tile_jobs = 0;
     for (const Impl::Emission& e : picks) {
         const TileKey key{e.component, e.source};
@@ -463,43 +718,108 @@ const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const
         ++s.point_tiles;
         const bool partial = !(e.area.south <= cdb13::extent(e.source).south && e.area.north >= cdb13::extent(e.source).north &&
                                e.area.west <= cdb13::extent(e.source).west && e.area.east >= cdb13::extent(e.source).east);
+        for (const LightPoint& lp : pt->lights) {
+            if (partial && !(lp.lat >= e.area.south && lp.lat < e.area.north && lp.lon >= e.area.west && lp.lon < e.area.east))
+                continue;
+            const double dist = length(lp.light.position - camera.position);
+            if (dist > view.light_distance || !frustum.intersects_sphere(lp.light.position, 1.0)) continue;
+            d.light_list.push_back(lp.light);
+            d.light_list.back().distance = float(dist);
+        }
         for (const Point& p : pt->points) {
             if (partial && !(p.lat >= e.area.south && p.lat < e.area.north && p.lon >= e.area.west && p.lon < e.area.east))
                 continue;
             const double dist = length(p.position - camera.position);
             if (dist < view.near_distance || dist > view.far_distance) continue;
+            // Only models in view and big enough to see are wanted (and kept).
+            const double pixels = 2.0 * double(p.size) * pixel_scale / std::max(dist, 1e-3);
+            if (pixels < view.min_pixels) continue;
+            if (!frustum.intersects_sphere(p.position, 2.0 * double(p.size))) continue;
             ++s.points;
             ModelSlot& slot = *p.model;
             const int st = slot.state.load(std::memory_order_acquire);
             slot.last_used.store(d.frame, std::memory_order_relaxed);
+            const int want = detail_bucket(pixels);
             if (st == kReady) {
-                const ModelMesh& m = *slot.mesh;
-                if (m.indices.empty()) continue;
-                if (!frustum.intersects_sphere(p.position, double(m.radius) * p.scale)) continue;
+                const auto mesh = std::atomic_load(&slot.mesh);
+                if (!mesh) continue;
+                if (want > slot.detail.load() && !slot.upgrading.load()) upgrades.push_back({dist, p.model, want});
+                if (mesh->indices.empty()) continue;
+                if (!frustum.intersects_sphere(p.position, double(mesh->radius) * p.scale)) continue;
                 ModelInstance inst;
-                inst.mesh = slot.mesh;
+                inst.mesh = mesh;
                 inst.position = p.position;
                 inst.axes = p.axes;
                 inst.distance = float(dist);
                 d.instances.push_back(std::move(inst));
             } else if (st == kIdle) {
-                to_load.push_back({dist, p.model});
+                to_load.push_back({dist, p.model, want});
             } else if (st == kLoading) {
                 ++s.waiting_for_model;
             }
         }
     }
 
+    // Tiled 2D models (runways, taxiways, aprons).
+    if (view.tiled_2d && !d.t2d_tiles.empty()) {
+        std::vector<cdb13::TileAddress> t2d;
+        for (const cdb13::TileAddress& t : d.t2d_tree)
+            if (t.lod == cdb13::kMinLod) d.select_t2d(t, std::nullopt, camera, view.far_distance, t2d);
+        for (const cdb13::TileAddress& t : t2d) {
+            auto& slot = d.t2d_slots[t];
+            if (!slot) {
+                slot = std::make_shared<ModelSlot>();
+                slot->tiled_2d = true;
+                slot->tile = t;
+            }
+            const double dist = length(Impl::centre_of(cdb13::extent(t)) - camera.position);
+            const int st = slot->state.load(std::memory_order_acquire);
+            if (st == kIdle) {
+                to_load.push_back({0.0, slot, 0});  // first: few and large
+                continue;
+            }
+            if (st != kReady) continue;
+            const auto mesh = std::atomic_load(&slot->mesh);
+            if (!mesh || mesh->indices.empty()) continue;
+            if (!frustum.intersects_sphere(slot->anchor, double(mesh->radius))) continue;
+            ModelInstance inst;
+            inst.mesh = mesh;
+            inst.position = slot->anchor;
+            inst.axes = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+            inst.draped = true;
+            inst.distance = float(dist);
+            d.instances.push_back(std::move(inst));
+            ++s.tiled_2d;
+        }
+    }
+
     // Models still to load, nearest first (a few hundred a frame).
     std::sort(to_load.begin(), to_load.end(), [](const Wanted& a, const Wanted& b) { return a.distance < b.distance; });
     std::size_t queued_now = 0;
+    std::size_t queue_room;
+    {
+        std::lock_guard<std::mutex> lock(d.m);
+        queue_room = d.jobs.size() < 600 ? 600 - d.jobs.size() : 0;  // a long queue only holds stale wishes
+    }
     for (const Wanted& w : to_load) {
-        if (queued_now >= 400) break;
+        if (queued_now >= std::min<std::size_t>(400, queue_room)) break;
         int expected = kIdle;
         if (!w.slot->state.compare_exchange_strong(expected, kLoading)) continue;
         ++queued_now;
+        w.slot->detail.store(w.detail);
         const std::shared_ptr<ModelSlot> slot = w.slot;
         d.enqueue(-w.distance, [&d, slot] { d.load_model(slot); });
+    }
+    // Loaded models that now look bigger get a finer version (behind new ones).
+    std::sort(upgrades.begin(), upgrades.end(), [](const Wanted& a, const Wanted& b) { return a.distance < b.distance; });
+    for (const Wanted& w : upgrades) {
+        if (queued_now >= std::min<std::size_t>(400, queue_room)) break;
+        bool expected = false;
+        if (!w.slot->upgrading.compare_exchange_strong(expected, true)) continue;
+        ++queued_now;
+        w.slot->detail.store(w.detail);
+        const std::shared_ptr<ModelSlot> slot = w.slot;
+        d.enqueue(-w.distance - 1.0e7, [&d, slot] { d.load_model(slot); });
     }
     s.waiting_for_model += to_load.size();
 
@@ -507,15 +827,26 @@ const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const
               [](const ModelInstance& a, const ModelInstance& b) { return a.distance < b.distance; });
     if (d.instances.size() > view.max_instances) d.instances.resize(view.max_instances);
     s.instances = d.instances.size();
+    std::sort(d.light_list.begin(), d.light_list.end(),
+              [](const LightInstance& a, const LightInstance& b) { return a.distance < b.distance; });
+    s.lights = d.light_list.size();
 
-    // Drop meshes not used for a while when over the budget.
-    {
-        std::lock_guard<std::mutex> lock(d.m);
+    // Drop meshes not used for a while when over the budget. The scan visits
+    // every loaded model, so it runs twice a second, not every frame.
+    std::lock_guard<std::mutex> lock(d.m);
+    s.meshes = meshes;
+    s.textures = textures;
+    if (d.frame % 30 == 0) {
         std::size_t bytes = 0, count = 0;
         std::vector<ModelSlot*> old;
+        std::unordered_map<const MeshTexture*, std::size_t> users;  // texture -> meshes holding it
         for (auto& [key, slot] : d.slots) {
             if (slot->state.load() != kReady) continue;
-            bytes += slot->mesh->memory_bytes();
+            const auto mesh = std::atomic_load(&slot->mesh);
+            if (!mesh) continue;
+            bytes += mesh->memory_bytes();
+            for (const auto& t : mesh->textures)
+                if (t && users[t.get()]++ == 0) bytes += t->rgba.size();
             ++count;
             if (slot->last_used.load() + 120 < d.frame) old.push_back(slot.get());
         }
@@ -524,19 +855,29 @@ const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const
             std::sort(old.begin(), old.end(), [](ModelSlot* a, ModelSlot* b) { return a->last_used < b->last_used; });
             for (ModelSlot* slot : old) {
                 if (bytes <= d.options.mesh_budget_bytes) break;
-                bytes -= slot->mesh->memory_bytes();
-                slot->mesh.reset();
+                if (slot->upgrading.load()) continue;
+                const auto mesh = std::atomic_load(&slot->mesh);
+                bytes -= mesh->memory_bytes();
+                for (const auto& t : mesh->textures)
+                    if (t && --users[t.get()] == 0) bytes -= t->rgba.size();
+                std::atomic_store(&slot->mesh, std::shared_ptr<const ModelMesh>());
+                slot->detail.store(0);
                 slot->state.store(kIdle);
             }
         }
-        s.queued = d.jobs.size() + d.running;
-        s.failed_total = d.failed_total;
-        s.last_error = d.last_error;
+        s.textures = users.size();
+        for (auto it = d.textures.begin(); it != d.textures.end();)
+            it = it->second.expired() ? d.textures.erase(it) : std::next(it);
     }
+    s.queued = d.jobs.size() + d.running;
+    s.failed_total = d.failed_total;
+    s.last_error = d.last_error;
     return d.instances;
 }
 
 ModelStats ModelLayer::stats() const { return impl_->last_stats; }
+
+const std::vector<LightInstance>& ModelLayer::lights() const { return impl_->light_list; }
 
 void ModelLayer::wait_idle() const {
     std::unique_lock<std::mutex> lock(impl_->m);

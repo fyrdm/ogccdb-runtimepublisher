@@ -27,13 +27,14 @@ for engine plugins and other languages. MIT licence.
   GTModel library), turns the OpenFlight file into a triangle mesh and publishes, per
   frame, the instances between a near and a far distance of the camera, nearest first.
   Position and heading follow CDB 1.3 Vol 1 §10.7.1.1.1 Requirement 108 (the terrain
-  height comes from `Terrain::ground_height()`). Models are drawn without their textures
-  for now.
+  height comes from `Terrain::ground_height()`). Meshes carry texture coordinates and
+  their textures (`.rgb` files, from the GTModel library or the GSModelTexture archives),
+  decoded once and shared between models.
 - **Geodesy** (`geodesy.hpp`): WGS-84 geodetic <-> ECEF.
 
 ## Build
 
-Needs an installed ogccdb-core 0.6 (`cmake --install` of ogccdb-core to a prefix).
+Needs an installed ogccdb-core 0.7 (`cmake --install` of ogccdb-core to a prefix).
 
 ```bash
 cmake -B build -S . -G Ninja -DCMAKE_PREFIX_PATH=$HOME/ogccdb-prefix

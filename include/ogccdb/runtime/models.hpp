@@ -23,9 +23,13 @@ namespace ogccdb::runtime {
 using GroundHeight = std::function<std::optional<double>(double lat, double lon)>;
 
 struct ModelLayerOptions {
-    int worker_threads = 2;
-    /// Memory for loaded model meshes; unused ones are dropped above it.
-    std::size_t mesh_budget_bytes = std::size_t{256} << 20;
+    int worker_threads = 4;  ///< loading and decoding (texture images take most)
+    /// Memory for loaded model meshes and their textures; unused ones are
+    /// dropped above it.
+    std::size_t mesh_budget_bytes = std::size_t{512} << 20;
+    /// Largest texture side kept; a model gets textures no larger than its
+    /// size on screen either.
+    int max_texture_size = 1024;
 };
 
 /// What to show this frame.
@@ -35,6 +39,16 @@ struct ModelView {
     double near_distance = 0.0;      ///< metres from the camera
     double far_distance = 3000.0;
     std::size_t max_instances = 20000;  ///< the nearest ones are kept
+    /// Models smaller than this on screen (bounding sphere diameter, pixels)
+    /// are neither loaded nor drawn. Loaded models get the model LOD and
+    /// texture size their screen size needs, finer as the camera comes closer.
+    double min_pixels = 2.0;
+    /// Tiled 2D models (dataset 310: runways, taxiways, aprons) laid on the terrain.
+    bool tiled_2d = true;
+    /// Light points (GSFeature airport and environmental lights), out to
+    /// `light_distance` metres: they are seen much farther than models.
+    bool lights = true;
+    double light_distance = 20000.0;
 };
 
 /// One model to draw: `mesh` in its own frame, moved to `position` (ECEF
@@ -45,6 +59,25 @@ struct ModelInstance {
     Vec3d position;
     std::array<float, 9> axes{};
     float distance = 0.0f;  ///< from the camera, metres
+    /// Laid on the terrain (tiled 2D models): a renderer should keep it in
+    /// front of the terrain it covers, which may be drawn coarser, and draw its
+    /// batches in order without depth writes: later faces (markings) lie on
+    /// earlier ones (pavement).
+    bool draped = false;
+};
+
+/// One light point to draw (CDB 1.3 Vol 1 Requirements 109, 110): a point of
+/// light, not a model. Its look comes from its light type (cdb13::light_look).
+struct LightInstance {
+    Vec3d position;                   ///< ECEF metres
+    std::array<float, 3> direction{}; ///< unit ECEF vector it shines along; zero: all round
+    std::array<float, 3> up{};        ///< local up, for slope indicators
+    std::array<std::uint8_t, 3> color{255, 255, 255};
+    float intensity = 1.0f;
+    float flash_period = 0.0f;  ///< seconds; 0 steady
+    float phase = 0.0f;         ///< seconds into the flash cycle at time 0 (LPH)
+    float slope_angle = 0.0f;   ///< degrees; > 0: white above, red below
+    float distance = 0.0f;      ///< from the camera, metres
 };
 
 struct ModelStats {
@@ -53,6 +86,9 @@ struct ModelStats {
     std::size_t instances = 0;        ///< models drawn
     std::size_t waiting_for_model = 0;///< in range but not loaded yet
     std::size_t meshes = 0;           ///< loaded models
+    std::size_t textures = 0;         ///< textures the loaded models use
+    std::size_t tiled_2d = 0;         ///< tiled 2D model tiles drawn
+    std::size_t lights = 0;           ///< light points drawn
     std::size_t queued = 0;
     std::size_t failed_total = 0;
     std::string last_error;
@@ -67,13 +103,16 @@ public:
     ModelLayer(const ModelLayer&) = delete;
     ModelLayer& operator=(const ModelLayer&) = delete;
 
-    /// True if the store has point tiles that may place models.
+    /// True if the store has point tiles that may place models or lights.
     bool has_models() const;
 
     /// Takes in finished work, picks the models to draw and queues the missing
     /// tiles and models. Call once per frame from one thread. The list stays
     /// valid until the next call, nearest first.
     const std::vector<ModelInstance>& update(const Camera& camera, const ModelView& view);
+
+    /// The light points picked by the last update(), nearest first.
+    const std::vector<LightInstance>& lights() const;
 
     ModelStats stats() const;
 
