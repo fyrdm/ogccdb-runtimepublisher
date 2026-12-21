@@ -4,7 +4,10 @@
 #include <cmath>
 #include <filesystem>
 
+#include "ogccdb/cdb13/model_archive.hpp"
 #include "ogccdb/cdb13/model_gen.hpp"
+#include "ogccdb/cdb13/model_path.hpp"
+#include "ogccdb/cdb13/tile_path.hpp"
 #include "ogccdb/cdb13/model_store.hpp"
 #include "ogccdb/cdb13/store.hpp"
 #include "ogccdb/cdb13/vector.hpp"
@@ -76,6 +79,42 @@ Camera camera_near(double east_m, double height = 40.0) {
     c.near_plane = 1.0;
     c.far_plane = 1.0e5;
     return c;
+}
+
+// A 2 x 2 verbatim RGB image file, all texels (r, g, b).
+std::vector<std::uint8_t> rgb_file(std::uint8_t r, std::uint8_t g, std::uint8_t b) {
+    std::vector<std::uint8_t> f(512, 0);
+    f[0] = 0x01;
+    f[1] = 0xDA;  // magic 474
+    f[3] = 1;     // 1 byte per channel
+    f[5] = 3;     // dimension
+    f[7] = 2;     // width
+    f[9] = 2;     // height
+    f[11] = 3;    // channels
+    for (std::uint8_t c : {r, g, b}) f.insert(f.end(), 4, c);
+    return f;
+}
+
+// One triangle with texture coordinates, its face naming palette texture 0.
+openflight::Model textured_triangle(const std::string& texture_path) {
+    openflight::Model m;
+    for (const auto& xy : {std::array<double, 2>{0, 0}, {1, 0}, {0, 1}}) {
+        openflight::Vertex v;
+        v.x = xy[0];
+        v.y = xy[1];
+        v.uv = std::array<float, 2>{float(xy[0]), float(xy[1])};
+        m.vertices.push_back(v);
+    }
+    m.textures = {{texture_path, 0}};
+    openflight::Node obj;
+    obj.kind = openflight::Node::Kind::object;
+    openflight::Face f;
+    f.vertices = {0, 1, 2};
+    f.texture = 0;
+    obj.faces = {f};
+    m.nodes = {openflight::make_zone("Box1", {0, 0, 0, 1, 1, 0})};
+    m.nodes[0].children = {obj};
+    return m;
 }
 
 void settle(ModelLayer& layer, const Camera& cam, const ModelView& view) {
@@ -208,4 +247,98 @@ TEST(ModelMesh, BlackFacesGetANeutralColour) {
     const ModelMesh mesh = build_model_mesh(m);
     ASSERT_EQ(mesh.indices.size(), 3u);
     EXPECT_GT(int(mesh.colors[0]) + mesh.colors[1] + mesh.colors[2], 300);
+}
+
+// Textured faces are grouped per texture; a texture that cannot be loaded
+// leaves its faces untextured with a neutral colour, and is counted.
+TEST(ModelMesh, TexturedFacesFormBatches) {
+    openflight::Model m = textured_triangle("tex/a.rgb");
+    m.textures.push_back({"tex/missing.rgb", 1});
+    openflight::Node& obj = m.nodes[0].children[0];
+    openflight::Face plain = obj.faces[0];
+    plain.texture = -1;
+    plain.color = {10, 200, 30, 255};
+    openflight::Face missing = obj.faces[0];
+    missing.texture = 1;
+    missing.color = {255, 255, 255, 255};
+    obj.faces.push_back(plain);
+    obj.faces.push_back(missing);
+
+    auto img = std::make_shared<MeshTexture>();
+    img->width = img->height = 1;
+    img->rgba = {1, 2, 3, 255};
+    std::vector<std::string> asked;
+    const TextureLoader load = [&](const std::string& p) -> std::shared_ptr<const MeshTexture> {
+        asked.push_back(p);
+        return p == "tex/a.rgb" ? img : nullptr;
+    };
+    const ModelMesh mesh = build_model_mesh(m, {}, load);
+    EXPECT_EQ(asked, (std::vector<std::string>{"tex/a.rgb", "tex/missing.rgb"}));
+    ASSERT_EQ(mesh.textures.size(), 1u);
+    EXPECT_EQ(mesh.textures[0].get(), img.get());
+    EXPECT_EQ(mesh.textured_faces, 2);
+    EXPECT_EQ(mesh.missing_textures, 1);
+    ASSERT_EQ(mesh.batches.size(), 2u);
+    EXPECT_EQ(mesh.batches[0].texture, -1);
+    EXPECT_EQ(mesh.batches[0].count, 6u);  // the plain and the missing one
+    EXPECT_EQ(mesh.batches[1].texture, 0);
+    EXPECT_EQ(mesh.batches[1].first, 6u);
+    EXPECT_EQ(mesh.batches[1].count, 3u);
+    ASSERT_EQ(mesh.uvs.size(), mesh.positions.size() / 3 * 2);
+    EXPECT_EQ(mesh.uvs[2], 1.0f);  // second vertex of the textured face: u = 1
+    // Textured: white; plain: its own colour; missing texture, white: neutral.
+    EXPECT_EQ(mesh.colors[0], 255);
+    EXPECT_EQ(mesh.colors[12 + 1], 200);
+    EXPECT_LT(mesh.colors[24], 200);
+}
+
+// Vertex colours count only in light modes 1 and 3; a face without a colour is neutral.
+TEST(ModelMesh, LightModeAndNoColour) {
+    openflight::Model m = textured_triangle("unused.rgb");
+    for (auto& v : m.vertices) v.color = openflight::Color{0, 0, 250, 255};
+    openflight::Face& f = m.nodes[0].children[0].faces[0];
+    f.texture = -1;
+    f.color = {250, 0, 0, 255};
+    EXPECT_EQ(build_model_mesh(m).colors[0], 250);  // light mode 0: face colour
+    f.light_mode = 1;
+    EXPECT_EQ(build_model_mesh(m).colors[2], 250);  // vertex colour
+    f.light_mode = 0;
+    f.has_color = false;
+    const ModelMesh n = build_model_mesh(m);
+    EXPECT_NE(n.colors[0], 250);
+    EXPECT_GT(int(n.colors[0]) + n.colors[1] + n.colors[2], 300);
+}
+
+// A geospecific model finds its texture in the 301 archive of the tile its
+// palette names, the path relative to the model's archive folder.
+TEST(Models, LoadsGeospecificTexture) {
+    const fs::path root = make_store("texture");
+    const auto tile2 = *cdb13::tile_from_latlon(kLat, kLon, 2);
+    cdb13::TileFile tex;
+    tex.tile = tile2;
+    tex.dataset = cdb13::kGSModelTexture;
+    tex.extension = "rgb";
+    const std::string name = cdb13::gsmodel_texture_file_name(tex, "Brick");
+    cdb13::TileFile zip = tex;
+    zip.extension = "zip";
+    cdb13::write_model_archive(root / cdb13::relative_path(zip), {{name, rgb_file(200, 100, 50)}});
+    const std::string palette =
+        "../../../301_GSModelTexture/L02/U" + std::to_string(tile2.u) + "/" + name;
+    cdb13::write_gsmodel_tile(root, tile2, {{{"AL015", 0, "Box1"}, textured_triangle(palette)}});
+
+    ModelLayer layer(root, [](double, double) { return std::optional<double>(100.0); });
+    ModelView view;
+    view.far_distance = 2000;
+    view.geotypical = false;
+    const Camera cam = camera_near(0.0, 200.0);
+    settle(layer, cam, view);
+    const auto& list = layer.update(cam, view);
+    ASSERT_EQ(list.size(), 1u) << layer.stats().last_error;
+    const ModelMesh& mesh = *list[0].mesh;
+    EXPECT_EQ(mesh.missing_textures, 0);
+    ASSERT_EQ(mesh.textures.size(), 1u);
+    EXPECT_EQ(mesh.textures[0]->width, 2);
+    EXPECT_EQ(mesh.textures[0]->rgba[0], 200);
+    EXPECT_EQ(mesh.textures[0]->rgba[2], 50);
+    EXPECT_EQ(layer.stats().textures, 1u);
 }

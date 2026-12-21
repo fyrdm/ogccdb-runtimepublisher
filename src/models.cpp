@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <deque>
 #include <exception>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -18,10 +19,12 @@
 #include "ogccdb/cdb13/model_archive.hpp"
 #include "ogccdb/cdb13/model_path.hpp"
 #include "ogccdb/cdb13/model_store.hpp"
+#include "ogccdb/cdb13/model_texture.hpp"
 #include "ogccdb/cdb13/store.hpp"
 #include "ogccdb/cdb13/tile_path.hpp"
 #include "ogccdb/cdb13/vector.hpp"
 #include "ogccdb/openflight/openflight.hpp"
+#include "ogccdb/openflight/rgb_image.hpp"
 #include "ogccdb/runtime/geodesy.hpp"
 #include "ogccdb/runtime/tile_tree.hpp"
 
@@ -150,6 +153,29 @@ struct Job {
     std::function<void()> run;
 };
 
+// Halves an image (2 x 2 average) until no side is over `max_size`.
+std::shared_ptr<const MeshTexture> fit(openflight::RgbImage img, int max_size) {
+    while ((img.width > max_size || img.height > max_size) && img.width > 1 && img.height > 1) {
+        openflight::RgbImage half;
+        half.width = img.width / 2;
+        half.height = img.height / 2;
+        half.channels = img.channels;
+        half.rgba.resize(std::size_t(half.width) * std::size_t(half.height) * 4);
+        for (int y = 0; y < half.height; ++y)
+            for (int x = 0; x < half.width; ++x)
+                for (int k = 0; k < 4; ++k) {
+                    auto at = [&](int xx, int yy) {
+                        return int(img.rgba[(std::size_t(yy) * std::size_t(img.width) + std::size_t(xx)) * 4 + std::size_t(k)]);
+                    };
+                    const int sum = at(2 * x, 2 * y) + at(2 * x + 1, 2 * y) + at(2 * x, 2 * y + 1) + at(2 * x + 1, 2 * y + 1);
+                    half.rgba[(std::size_t(y) * std::size_t(half.width) + std::size_t(x)) * 4 + std::size_t(k)] =
+                        std::uint8_t((sum + 2) / 4);
+                }
+        img = std::move(half);
+    }
+    return std::make_shared<const MeshTexture>(std::move(img));
+}
+
 }  // namespace
 
 struct ModelLayer::Impl {
@@ -168,6 +194,8 @@ struct ModelLayer::Impl {
     std::size_t failed_total = 0;
     std::string last_error;
     std::unordered_map<std::string, std::shared_ptr<ModelSlot>> slots;
+    // Decoded textures, kept while a mesh holds them (file + "|" + member).
+    std::unordered_map<std::string, std::weak_ptr<const MeshTexture>> textures;
 
     // Main thread only.
     std::unordered_map<TileKey, std::shared_ptr<PointTile>, TileKeyHash> point_tiles;
@@ -221,10 +249,33 @@ struct ModelLayer::Impl {
     }
 
     // ---- loading ----
+    /// Loads the texture a palette path names, relative to `model_dir`, once
+    /// for all the models that use it (CDB 1.3 Vol 6 §6.13.4).
+    std::shared_ptr<const MeshTexture> texture(const fs::path& model_dir, const std::string& path) {
+        const auto where = cdb13::locate_model_texture(root, model_dir, path);
+        if (!where) return nullptr;
+        const std::string key = where->file.string() + "|" + where->member;
+        {
+            std::lock_guard<std::mutex> lock(m);
+            if (auto hit = textures[key].lock()) return hit;
+        }
+        try {
+            auto img = fit(openflight::decode_rgb_image(cdb13::read_model_texture(*where), key), options.max_texture_size);
+            std::lock_guard<std::mutex> lock(m);
+            auto& cached = textures[key];
+            if (auto other = cached.lock()) return other;  // another worker was faster
+            cached = img;
+            return img;
+        } catch (const std::exception&) {
+            return nullptr;
+        }
+    }
+
     void load_model(const std::shared_ptr<ModelSlot>& s) {
         try {
             openflight::Model model;
             ExternalLoader external;
+            fs::path model_dir;
             if (s->geospecific) {
                 // CDB 1.3 Vol 1 §10.8.1: the geometry archive of the tile at the model's LOD.
                 cdb13::TileFile f;
@@ -232,6 +283,7 @@ struct ModelLayer::Impl {
                 f.dataset = cdb13::kGSModelGeometry;
                 f.extension = "zip";
                 const fs::path archive = root / cdb13::relative_path(f);
+                model_dir = archive.parent_path();
                 f.extension = "flt";
                 const std::string member = cdb13::gsmodel_file_name(f, s->id);
                 model = openflight::read_openflight(cdb13::read_model_archive_member(archive, member), member);
@@ -240,17 +292,17 @@ struct ModelLayer::Impl {
                 if (!path) throw std::runtime_error("model " + s->id.modl + " is not in the GTModel library");
                 model = openflight::read_openflight(*path);
                 const fs::path dir = path->parent_path();
+                model_dir = dir;
                 external = [dir](const std::string& p) -> std::optional<openflight::Model> {
-                    std::string q = p;
-                    std::replace(q.begin(), q.end(), '\\', '/');
                     try {
-                        return openflight::read_openflight(dir / q);
+                        return openflight::read_openflight(dir / p);
                     } catch (const std::exception&) {
                         return std::nullopt;
                     }
                 };
             }
-            s->mesh = std::make_shared<const ModelMesh>(build_model_mesh(model, external));
+            const TextureLoader textures = [this, model_dir](const std::string& p) { return texture(model_dir, p); };
+            s->mesh = std::make_shared<const ModelMesh>(build_model_mesh(model, external, textures));
             s->state.store(kReady, std::memory_order_release);
         } catch (const std::exception& e) {
             s->state.store(kFailed, std::memory_order_release);
@@ -513,9 +565,12 @@ const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const
         std::lock_guard<std::mutex> lock(d.m);
         std::size_t bytes = 0, count = 0;
         std::vector<ModelSlot*> old;
+        std::unordered_map<const MeshTexture*, std::size_t> users;  // texture -> meshes holding it
         for (auto& [key, slot] : d.slots) {
             if (slot->state.load() != kReady) continue;
             bytes += slot->mesh->memory_bytes();
+            for (const auto& t : slot->mesh->textures)
+                if (t && users[t.get()]++ == 0) bytes += t->rgba.size();
             ++count;
             if (slot->last_used.load() + 120 < d.frame) old.push_back(slot.get());
         }
@@ -525,10 +580,15 @@ const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const
             for (ModelSlot* slot : old) {
                 if (bytes <= d.options.mesh_budget_bytes) break;
                 bytes -= slot->mesh->memory_bytes();
+                for (const auto& t : slot->mesh->textures)
+                    if (t && --users[t.get()] == 0) bytes -= t->rgba.size();
                 slot->mesh.reset();
                 slot->state.store(kIdle);
             }
         }
+        s.textures = users.size();
+        for (auto it = d.textures.begin(); it != d.textures.end();)
+            it = it->second.expired() ? d.textures.erase(it) : std::next(it);
         s.queued = d.jobs.size() + d.running;
         s.failed_total = d.failed_total;
         s.last_error = d.last_error;

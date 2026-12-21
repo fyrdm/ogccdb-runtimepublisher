@@ -24,8 +24,11 @@ using GroundHeight = std::function<std::optional<double>(double lat, double lon)
 
 struct ModelLayerOptions {
     int worker_threads = 2;
-    /// Memory for loaded model meshes; unused ones are dropped above it.
-    std::size_t mesh_budget_bytes = std::size_t{256} << 20;
+    /// Memory for loaded model meshes and their textures; unused ones are
+    /// dropped above it.
+    std::size_t mesh_budget_bytes = std::size_t{512} << 20;
+    /// Larger textures are halved until no side is over this.
+    int max_texture_size = 1024;
 };
 
 /// What to show this frame.
@@ -53,6 +56,7 @@ struct ModelStats {
     std::size_t instances = 0;        ///< models drawn
     std::size_t waiting_for_model = 0;///< in range but not loaded yet
     std::size_t meshes = 0;           ///< loaded models
+    std::size_t textures = 0;         ///< textures the loaded models use
     std::size_t queued = 0;
     std::size_t failed_total = 0;
     std::string last_error;

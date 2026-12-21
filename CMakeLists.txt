@@ -9,7 +9,7 @@ if(OGCCDB_RUNTIME_BUILD_TESTS)
   list(APPEND VCPKG_MANIFEST_FEATURES tests)
 endif()
 
-project(ogccdb-runtimepublisher VERSION 0.2.0 LANGUAGES C CXX)
+project(ogccdb-runtimepublisher VERSION 0.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -21,8 +21,8 @@ endif()
 
 include(GNUInstallDirs)
 
-# While ogccdb-core is 0.x, a minor release may change its API: 0.6 accepts 0.6.z only.
-find_package(ogccdb-core 0.6 CONFIG REQUIRED)
+# While ogccdb-core is 0.x, a minor release may change its API: 0.7 accepts 0.7.z only.
+find_package(ogccdb-core 0.7 CONFIG REQUIRED)
 find_package(Threads REQUIRED)
 
 add_library(ogccdb_runtime

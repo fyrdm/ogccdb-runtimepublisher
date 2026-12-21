@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
+#include <memory>
+#include <utility>
 
 namespace ogccdb::runtime {
 
@@ -24,12 +27,59 @@ std::array<double, 3> transform(const Matrix& m, double x, double y, double z) {
             x * m[2] + y * m[6] + z * m[10] + m[14]};
 }
 
+constexpr openflight::Color kNeutral{185, 180, 170, 255};
+
+bool is_dark(const openflight::Color& c) { return int(c.r) + c.g + c.b < 45; }
+bool is_white(const openflight::Color& c) { return c.r > 235 && c.g > 235 && c.b > 235; }
+
+// Joins a path to a folder prefix ("" or ending in '/'), '/' separators.
+std::string join(const std::string& prefix, std::string p) {
+    std::replace(p.begin(), p.end(), '\\', '/');
+    return prefix + p;
+}
+
+std::string folder_of(const std::string& path) {
+    const auto slash = path.rfind('/');
+    return slash == std::string::npos ? std::string() : path.substr(0, slash + 1);
+}
+
 struct Builder {
     const ExternalLoader& load;
+    const TextureLoader& load_texture;
     ModelMesh& mesh;
+    // Mesh texture of each (model, palette index); -1 if it could not be loaded.
+    std::map<std::pair<const openflight::Model*, int>, int> texture_of;
+    std::map<const MeshTexture*, int> slot_of;
+    std::map<int, std::vector<std::uint32_t>> triangles;  // by mesh texture
 
-    void add_face(const openflight::Model& m, const openflight::Face& f, const Matrix& t) {
+    int texture(const openflight::Model& m, const std::string& prefix, int palette_index) {
+        if (palette_index < 0 || !load_texture) return -1;
+        const auto key = std::make_pair(&m, palette_index);
+        const auto it = texture_of.find(key);
+        if (it != texture_of.end()) return it->second;
+        int slot = -1;
+        for (const openflight::Texture& t : m.textures) {
+            if (t.index != palette_index) continue;
+            if (auto img = load_texture(join(prefix, t.file))) {
+                const auto found = slot_of.find(img.get());
+                if (found != slot_of.end()) {
+                    slot = found->second;
+                } else {
+                    slot = int(mesh.textures.size());
+                    slot_of[img.get()] = slot;
+                    mesh.textures.push_back(std::move(img));
+                }
+            }
+            break;
+        }
+        if (slot < 0) ++mesh.missing_textures;
+        texture_of[key] = slot;
+        return slot;
+    }
+
+    void add_face(const openflight::Model& m, const std::string& prefix, const openflight::Face& f, const Matrix& t) {
         if (f.vertices.size() < 3 || f.transparency > 58982) return;  // > 90 % clear
+        if (f.flags & openflight::Face::kHidden) return;
         std::vector<std::array<double, 3>> p;
         p.reserve(f.vertices.size());
         for (std::uint32_t i : f.vertices) {
@@ -51,28 +101,37 @@ struct Builder {
         nx /= l;
         ny /= l;
         nz /= l;
-        openflight::Color c = f.color;
+
         if (f.texture >= 0) ++mesh.textured_faces;
-        // The packed colour is only meaningful when the face carries one; models
-        // that colour from the palette or from a texture give black or white here.
-        // Until those are drawn, show a neutral wall colour instead.
-        const bool dark = int(c.r) + c.g + c.b < 45;
-        const bool white = c.r > 235 && c.g > 235 && c.b > 235;
-        if (dark || (f.texture >= 0 && white)) c = {185, 180, 170, c.a};
+        const int tex = texture(m, prefix, f.texture);
+        // Face colour (Vol 6 Annex B, Face Record): with a texture it tints the
+        // texture unless "texture white" is set or it is plain black or white.
+        openflight::Color c = f.color;
+        const bool usable = f.has_color && !is_dark(c);
+        if (tex >= 0) {
+            if (f.texture_white || !usable || is_white(c)) c = {255, 255, 255, c.a};
+        } else if (!usable || (f.texture >= 0 && is_white(c))) {
+            c = {kNeutral.r, kNeutral.g, kNeutral.b, c.a};
+        }
+        const bool vertex_colours = (f.light_mode == 1 || f.light_mode == 3) && tex < 0;
+
         const auto base = std::uint32_t(mesh.positions.size() / 3);
         for (std::size_t i = 0; i < p.size(); ++i) {
             for (int k = 0; k < 3; ++k) mesh.positions.push_back(float(p[i][std::size_t(k)]));
             mesh.normals.insert(mesh.normals.end(), {float(nx), float(ny), float(nz)});
             const openflight::Vertex& v = m.vertices[f.vertices[i]];
-            const bool vertex_ok = f.texture < 0 && v.color && int(v.color->r) + v.color->g + v.color->b >= 45;
-            const openflight::Color vc = vertex_ok ? *v.color : c;
+            const openflight::Color vc = vertex_colours && v.color && !is_dark(*v.color) ? *v.color : c;
             mesh.colors.insert(mesh.colors.end(), {vc.r, vc.g, vc.b, 255});
+            const bool uv = tex >= 0 && v.uv;
+            mesh.uvs.insert(mesh.uvs.end(), {uv ? (*v.uv)[0] : 0.0f, uv ? (*v.uv)[1] : 0.0f});
             mesh.radius = std::max(mesh.radius, float(std::sqrt(p[i][0] * p[i][0] + p[i][1] * p[i][1] + p[i][2] * p[i][2])));
         }
-        for (std::uint32_t i = 1; i + 1 < p.size(); ++i) mesh.indices.insert(mesh.indices.end(), {base, base + i, base + i + 1});
+        auto& out = triangles[tex];
+        for (std::uint32_t i = 1; i + 1 < p.size(); ++i) out.insert(out.end(), {base, base + i, base + i + 1});
     }
 
-    void walk(const openflight::Model& m, const std::vector<openflight::Node>& nodes, const Matrix& parent, int depth) {
+    void walk(const openflight::Model& m, const std::string& prefix, const std::vector<openflight::Node>& nodes,
+              const Matrix& parent, int depth) {
         // Of several LOD nodes under one parent, the one switched in closest.
         const openflight::Node* best = nullptr;
         for (const openflight::Node& n : nodes)
@@ -85,21 +144,38 @@ struct Builder {
                 for (std::size_t i = 0; i < 16; ++i) local[i] = double((*n.matrix)[i]);
                 t = multiply(local, parent);
             }
-            for (const openflight::Face& f : n.faces) add_face(m, f, t);
+            for (const openflight::Face& f : n.faces) add_face(m, prefix, f, t);
             if (n.kind == openflight::Node::Kind::external && !n.external_path.empty() && load && depth < 4) {
-                if (const auto ext = load(n.external_path)) walk(*ext, ext->nodes, t, depth + 1);
+                const std::string path = join(prefix, n.external_path);
+                if (const auto ext = load(path)) {
+                    // The referenced model is kept alive until the mesh is built.
+                    externals.push_back(std::make_unique<openflight::Model>(std::move(*ext)));
+                    const openflight::Model& e = *externals.back();
+                    walk(e, folder_of(path), e.nodes, t, depth + 1);
+                }
             }
-            walk(m, n.children, t, depth);
+            walk(m, prefix, n.children, t, depth);
         }
     }
+
+    void finish() {
+        for (auto& [tex, list] : triangles) {
+            if (list.empty()) continue;
+            mesh.batches.push_back({std::uint32_t(mesh.indices.size()), std::uint32_t(list.size()), tex});
+            mesh.indices.insert(mesh.indices.end(), list.begin(), list.end());
+        }
+    }
+
+    std::vector<std::unique_ptr<openflight::Model>> externals;
 };
 
 }  // namespace
 
-ModelMesh build_model_mesh(const openflight::Model& model, const ExternalLoader& load) {
+ModelMesh build_model_mesh(const openflight::Model& model, const ExternalLoader& load, const TextureLoader& textures) {
     ModelMesh mesh;
-    Builder b{load, mesh};
-    b.walk(model, model.nodes, kIdentity, 0);
+    Builder b{load, textures, mesh, {}, {}, {}, {}};
+    b.walk(model, "", model.nodes, kIdentity, 0);
+    b.finish();
     return mesh;
 }
 
