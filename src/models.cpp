@@ -111,6 +111,8 @@ enum State { kIdle = 0, kLoading = 1, kReady = 2, kFailed = 3 };
 /// A model to load: its key says where it is.
 struct ModelSlot {
     bool geospecific = true;
+    bool tiled_2d = false;    // a T2DModelGeometry tile (dataset 310): `tile` names it
+    Vec3d anchor;             // tiled 2D: where the mesh's origin is (ECEF)
     cdb13::ModelId id;
     cdb13::TileAddress tile;  // archive tile of a geospecific model
     std::atomic<int> state{kIdle};
@@ -194,6 +196,8 @@ struct ModelLayer::Impl {
     GroundHeight ground;
     ModelLayerOptions options;
     std::vector<ComponentIndex> components;
+    TileSet t2d_tiles, t2d_tree;  // tiles with a tiled 2D model file, and their ancestors
+    std::unordered_map<cdb13::TileAddress, std::shared_ptr<ModelSlot>, TileAddressHash> t2d_slots;  // main thread
 
     // Shared with the workers, under `m`.
     mutable std::mutex m;
@@ -288,6 +292,10 @@ struct ModelLayer::Impl {
             openflight::Model model;
             ExternalLoader external;
             fs::path model_dir;
+            if (s->tiled_2d) {
+                load_tiled_2d(s);
+                return;
+            }
             if (s->geospecific) {
                 // CDB 1.3 Vol 1 §10.8.1: the geometry archive of the tile at the model's LOD.
                 cdb13::TileFile f;
@@ -340,6 +348,79 @@ struct ModelLayer::Impl {
         }
     }
 
+    /// A tiled 2D model (runways, taxiways, aprons): one OpenFlight file per
+    /// tile (CDB 1.3 Vol 1 §10.8.3), laid on the terrain.
+    void load_tiled_2d(const std::shared_ptr<ModelSlot>& s) {
+        cdb13::TileFile f;
+        f.tile = s->tile;
+        f.dataset = cdb13::kT2DModelGeometry;
+        f.extension = "flt";
+        const fs::path path = root / cdb13::relative_path(f);
+        const openflight::Model model = openflight::read_openflight(path);
+        const fs::path dir = path.parent_path();
+        const int tex_size = std::min(512, options.max_texture_size);
+        const TextureLoader textures = [this, dir, tex_size](const std::string& p) { return texture(dir, p, tex_size); };
+        ModelMesh mesh = build_model_mesh(model, {}, textures);
+
+        // Vertex X and Y are degrees: longitude and latitude, or (as some stores
+        // write them with a flat-earth header) offsets from the tile's south-west
+        // corner. Z is the height above the terrain (see docs/DECISIONS.md).
+        const cdb13::GeoExtent e = cdb13::extent(s->tile);
+        const double w = e.east - e.west, hgt = e.north - e.south;
+        bool offsets = true;
+        for (std::size_t i = 0; i + 2 < mesh.positions.size(); i += 3) {
+            const double x = mesh.positions[i], y = mesh.positions[i + 1];
+            if (x < -0.01 * w || x > 1.01 * w || y < -0.01 * hgt || y > 1.01 * hgt) offsets = false;
+        }
+        const double clat = (e.south + e.north) / 2, clon = (e.west + e.east) / 2;
+        const auto ground_at = [&](double lat, double lon) {
+            const auto g = ground ? ground(lat, lon) : std::nullopt;
+            return g.value_or(0.0);
+        };
+        s->anchor = geodetic_to_ecef({clat, clon, ground_at(clat, clon)});
+        float radius = 0;
+        for (std::size_t i = 0; i + 2 < mesh.positions.size(); i += 3) {
+            const double lon = offsets ? e.west + mesh.positions[i] : mesh.positions[i];
+            const double lat = offsets ? e.south + mesh.positions[i + 1] : mesh.positions[i + 1];
+            const Vec3d p = geodetic_to_ecef({lat, lon, ground_at(lat, lon) + mesh.positions[i + 2]}) - s->anchor;
+            const Vec3d up = ellipsoid_up(lat, lon);
+            mesh.positions[i] = float(p.x), mesh.positions[i + 1] = float(p.y), mesh.positions[i + 2] = float(p.z);
+            mesh.normals[i] = float(up.x), mesh.normals[i + 1] = float(up.y), mesh.normals[i + 2] = float(up.z);
+            radius = std::max(radius, float(length(p)));
+        }
+        mesh.radius = radius;
+        auto ready = std::make_shared<const ModelMesh>(std::move(mesh));
+        std::lock_guard<std::mutex> lock(m);
+        std::atomic_store(&s->mesh, std::shared_ptr<const ModelMesh>(std::move(ready)));
+        s->state.store(kReady, std::memory_order_release);
+    }
+
+    /// Tiled 2D model tiles to draw: the finest existing tile near the camera
+    /// (a finer tile replaces its coarser parent), coarser ones further away.
+    void select_t2d(const cdb13::TileAddress& tile, std::optional<cdb13::TileAddress> fallback, const Camera& cam,
+                    double far_distance, std::vector<cdb13::TileAddress>& out) const {
+        const cdb13::GeoExtent e = cdb13::extent(tile);
+        const double mid_lat = (e.south + e.north) / 2;
+        const double width = (e.east - e.west) * std::cos(mid_lat * kDegToRad) * 111320.0;
+        const double height = (e.north - e.south) * 110574.0;
+        const double radius = 0.5 * std::hypot(width, height) + 1000.0;
+        const double d_centre = length(centre_of(e) - cam.position);
+        if (d_centre - radius > far_distance) return;
+        if (t2d_tiles.count(tile)) fallback = tile;
+        bool refine = false;
+        if (d_centre < 3.0 * std::max(width, height))
+            for (const cdb13::TileAddress& k : child_tiles(tile))
+                if (t2d_tree.count(k)) refine = true;
+        if (refine) {
+            // A finer tile replaces its coarser parent, as for vector tiles (CDB
+            // 1.3 Vol 1 §10.7.1.6.4; the spec says nothing for tiled 2D models).
+            for (const cdb13::TileAddress& k : child_tiles(tile))
+                if (t2d_tree.count(k)) select_t2d(k, std::nullopt, cam, far_distance, out);
+        } else if (fallback) {
+            out.push_back(*fallback);
+        }
+    }
+
     void load_points(std::size_t ci, const cdb13::TileAddress& tile, const std::shared_ptr<PointTile>& out) {
         try {
             const ComponentIndex& c = components[ci];
@@ -380,7 +461,8 @@ struct ModelLayer::Impl {
         p.lon = pos.lon;
         // Requirement 108: Z is the height above the terrain unless AHGT says it is absolute.
         const bool absolute = t.has_z && a.get(i, "AHGT") && as_bool(*a.get(i, "AHGT"));
-        double h = t.has_z ? pos.z : 0.0;
+        // Some stores fill Z with 99999 for "no value": treated as 0 (see docs/DECISIONS.md).
+        double h = t.has_z && std::abs(pos.z) < 10000.0 ? pos.z : 0.0;
         if (!absolute) {
             const auto g = ground ? ground(pos.lat, pos.lon) : std::nullopt;
             h += g.value_or(0.0);
@@ -494,6 +576,12 @@ ModelLayer::ModelLayer(const fs::path& cdb_root, GroundHeight ground, ModelLayer
             if (!ci.tiles.empty()) d.components.push_back(std::move(ci));
         }
     }
+    for (const cdb13::TileFile& f : d.store->list_tiles({cdb13::kT2DModelGeometry, std::nullopt, std::nullopt})) {
+        if (f.extension != "flt") continue;
+        d.t2d_tiles.insert(f.tile);
+        for (std::optional<cdb13::TileAddress> t = f.tile; t; t = cdb13::parent_tile(*t))
+            if (!d.t2d_tree.insert(*t).second) break;
+    }
     const int n = std::max(1, options.worker_threads);
     for (int i = 0; i < n; ++i) d.workers.emplace_back([this] { impl_->worker_loop(); });
 }
@@ -507,7 +595,7 @@ ModelLayer::~ModelLayer() {
     for (std::thread& t : impl_->workers) t.join();
 }
 
-bool ModelLayer::has_models() const { return !impl_->components.empty(); }
+bool ModelLayer::has_models() const { return !impl_->components.empty() || !impl_->t2d_tiles.empty(); }
 
 const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const ModelView& view) {
     Impl& d = *impl_;
@@ -586,6 +674,38 @@ const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const
             } else if (st == kLoading) {
                 ++s.waiting_for_model;
             }
+        }
+    }
+
+    // Tiled 2D models (runways, taxiways, aprons).
+    if (view.tiled_2d && !d.t2d_tiles.empty()) {
+        std::vector<cdb13::TileAddress> t2d;
+        for (const cdb13::TileAddress& t : d.t2d_tree)
+            if (t.lod == cdb13::kMinLod) d.select_t2d(t, std::nullopt, camera, view.far_distance, t2d);
+        for (const cdb13::TileAddress& t : t2d) {
+            auto& slot = d.t2d_slots[t];
+            if (!slot) {
+                slot = std::make_shared<ModelSlot>();
+                slot->tiled_2d = true;
+                slot->tile = t;
+            }
+            const double dist = length(Impl::centre_of(cdb13::extent(t)) - camera.position);
+            const int st = slot->state.load(std::memory_order_acquire);
+            if (st == kIdle) {
+                to_load.push_back({0.0, slot, 0});  // first: few and large
+                continue;
+            }
+            if (st != kReady) continue;
+            const auto mesh = std::atomic_load(&slot->mesh);
+            if (!mesh || mesh->indices.empty()) continue;
+            if (!frustum.intersects_sphere(slot->anchor, double(mesh->radius))) continue;
+            ModelInstance inst;
+            inst.mesh = mesh;
+            inst.position = slot->anchor;
+            inst.axes = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+            inst.distance = float(dist);
+            d.instances.push_back(std::move(inst));
+            ++s.tiled_2d;
         }
     }
 

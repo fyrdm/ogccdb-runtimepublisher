@@ -393,3 +393,45 @@ TEST(ModelMesh, LodBySignificantSize) {
     EXPECT_EQ(build_model_mesh(m, {}, {}, 4.0).indices.size(), 3u);      // middle: fine
     EXPECT_EQ(build_model_mesh(m, {}, {}, 0.5).indices.size(), 3u);      // none fits: finest
 }
+
+// A tiled 2D model (dataset 310) with vertices as degree offsets from the
+// tile's south-west corner is laid on the terrain.
+TEST(Models, TiledTwoDModelLiesOnTheTerrain) {
+    const fs::path root = make_store("t2d");
+    cdb13::TileFile f;
+    f.tile = *cdb13::tile_from_latlon(kLat, kLon, 2);
+    f.dataset = cdb13::kT2DModelGeometry;
+    f.extension = "flt";
+    const cdb13::GeoExtent e = cdb13::extent(f.tile);
+    openflight::Model m = textured_triangle("none.rgb");
+    m.textures.clear();
+    m.nodes[0].children[0].faces[0].texture = -1;
+    // A triangle around the camera's spot, in offsets from the corner.
+    const double x0 = kLon - e.west, y0 = kLat - e.south;
+    m.vertices[0].x = x0 - 0.001, m.vertices[0].y = y0 - 0.001;
+    m.vertices[1].x = x0 + 0.001, m.vertices[1].y = y0 - 0.001;
+    m.vertices[2].x = x0, m.vertices[2].y = y0 + 0.001;
+    const fs::path path = root / cdb13::relative_path(f);
+    fs::create_directories(path.parent_path());
+    openflight::write_openflight(path, m);
+
+    ModelLayer layer(root, [](double, double) { return std::optional<double>(100.0); });
+    ModelView view;
+    view.geospecific = view.geotypical = false;
+    view.far_distance = 5000;
+    const Camera cam = camera_near(0.0, 600.0);
+    settle(layer, cam, view);
+    const auto& list = layer.update(cam, view);
+    ASSERT_EQ(list.size(), 1u) << layer.stats().last_error;
+    EXPECT_EQ(layer.stats().tiled_2d, 1u);
+    const ModelMesh& mesh = *list[0].mesh;
+    ASSERT_EQ(mesh.positions.size(), 9u);
+    for (int v = 0; v < 3; ++v) {
+        const Vec3d p = list[0].position + Vec3d{mesh.positions[v * 3], mesh.positions[v * 3 + 1], mesh.positions[v * 3 + 2]};
+        const Geodetic g = ecef_to_geodetic(p);
+        EXPECT_NEAR(g.height, 100.0, 0.05);
+        EXPECT_NEAR(g.lat, kLat + (v == 2 ? 0.001 : -0.001), 1e-6);
+    }
+    view.tiled_2d = false;
+    EXPECT_TRUE(layer.update(cam, view).empty());
+}

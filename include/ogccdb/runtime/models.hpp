@@ -43,6 +43,8 @@ struct ModelView {
     /// are neither loaded nor drawn. Loaded models get the model LOD and
     /// texture size their screen size needs, finer as the camera comes closer.
     double min_pixels = 2.0;
+    /// Tiled 2D models (dataset 310: runways, taxiways, aprons) laid on the terrain.
+    bool tiled_2d = true;
 };
 
 /// One model to draw: `mesh` in its own frame, moved to `position` (ECEF
@@ -62,6 +64,7 @@ struct ModelStats {
     std::size_t waiting_for_model = 0;///< in range but not loaded yet
     std::size_t meshes = 0;           ///< loaded models
     std::size_t textures = 0;         ///< textures the loaded models use
+    std::size_t tiled_2d = 0;         ///< tiled 2D model tiles drawn
     std::size_t queued = 0;
     std::size_t failed_total = 0;
     std::string last_error;

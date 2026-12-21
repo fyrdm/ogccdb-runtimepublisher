@@ -48,3 +48,8 @@
   that runtime and aborted ("foreign exception"); with `RTLD_DEEPBIND` the system C++
   library, already loaded and bound to the engine's allocator, and PROJ freed each
   other's memory at load time. Only C types and runtime-owned memory cross the C API.
+- 2026-12-21 — Models from real stores. Choices where the spec is silent or a store departs from it:
+  - Point Z of 10 km or more (stores write 99999 for "no value") counts as 0, so the model stands on the terrain.
+  - Tiled 2D models (dataset 310): vertex X and Y are read as degrees. Vol 6 asks for a geodetic header for T2DModels; a store seen in use writes a flat-earth header with offsets from the tile's south-west corner instead. When every vertex lies within the tile's size, X and Y are taken as such offsets, else as longitude and latitude. Z is the height above the terrain (the store has 0 everywhere), and each vertex is laid on the terrain height there.
+  - Tiled 2D tiles follow the vector rule: a finer tile replaces its coarser parent (Vol 1 §10.7.1.6.4); a parent is refined when the camera is within 3 tile sizes.
+  - Models are loaded and kept only while inside the view and at least `min_pixels` wide; textures are no larger than the model's size on screen (power-of-two buckets, 16-2048 px) and are baked into colours under 64 px.
