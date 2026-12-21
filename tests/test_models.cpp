@@ -298,6 +298,23 @@ TEST(ModelMesh, TexturedFacesFormBatches) {
     EXPECT_EQ(baked.batches[0].texture, -1);
     EXPECT_EQ(baked.colors[0], 1);
     EXPECT_EQ(baked.colors[2], 3);
+
+    // In face order: the textured face first, then the two untextured ones.
+    const ModelMesh ordered = build_model_mesh(m, {}, load, 0.0, false, true);
+    ASSERT_EQ(ordered.batches.size(), 2u);
+    EXPECT_EQ(ordered.batches[0].texture, 0);
+    EXPECT_EQ(ordered.batches[0].count, 3u);
+    EXPECT_EQ(ordered.batches[1].texture, -1);
+    EXPECT_EQ(ordered.batches[1].first, 3u);
+    EXPECT_EQ(ordered.batches[1].count, 6u);
+
+    // A higher relative priority goes last, whatever its place in the file.
+    obj.faces[0].priority = 1;
+    const ModelMesh layered = build_model_mesh(m, {}, load, 0.0, false, true);
+    ASSERT_EQ(layered.batches.size(), 2u);
+    EXPECT_EQ(layered.batches[0].texture, -1);
+    EXPECT_EQ(layered.batches[1].texture, 0);
+    EXPECT_EQ(layered.batches[1].first, 6u);
 }
 
 // Vertex colours count only in light modes 1 and 3; a face without a colour is neutral.

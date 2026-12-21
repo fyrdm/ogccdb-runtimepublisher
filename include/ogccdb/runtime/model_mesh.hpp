@@ -76,8 +76,13 @@ using TextureLoader = std::function<std::shared_ptr<const MeshTexture>(const std
 ///
 /// With `bake_textures`, textured faces take their texture's average colour
 /// instead (one batch, no textures): for models only a few pixels wide.
+///
+/// Batches group faces by texture, unless `keep_face_order`: then they follow
+/// the faces' relative priority, and their order in the file within one
+/// priority, for coplanar layers drawn in that order (markings on a runway;
+/// CDB 1.3 Vol 6 Annex B, Face Record).
 ModelMesh build_model_mesh(const openflight::Model& model, const ExternalLoader& load = {},
                            const TextureLoader& textures = {}, double max_significant_size = 0.0,
-                           bool bake_textures = false);
+                           bool bake_textures = false, bool keep_face_order = false);
 
 }  // namespace ogccdb::runtime

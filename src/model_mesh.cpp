@@ -48,6 +48,7 @@ struct Builder {
     const TextureLoader& load_texture;
     double max_ss;
     bool bake;
+    bool keep_order;
     ModelMesh& mesh;
     std::map<const MeshTexture*, openflight::Color> average_of;
 
@@ -68,6 +69,8 @@ struct Builder {
     std::map<std::pair<const openflight::Model*, int>, int> texture_of;
     std::map<const MeshTexture*, int> slot_of;
     std::map<int, std::vector<std::uint32_t>> triangles;  // by mesh texture
+    // keep_order: runs of one texture in face order, by relative priority.
+    std::map<int, std::vector<std::pair<int, std::vector<std::uint32_t>>>> runs;
 
     int texture(const openflight::Model& m, const std::string& prefix, int palette_index) {
         if (palette_index < 0 || !load_texture) return -1;
@@ -150,7 +153,13 @@ struct Builder {
             mesh.uvs.insert(mesh.uvs.end(), {uv ? (*v.uv)[0] : 0.0f, uv ? (*v.uv)[1] : 0.0f});
             mesh.radius = std::max(mesh.radius, float(std::sqrt(p[i][0] * p[i][0] + p[i][1] * p[i][1] + p[i][2] * p[i][2])));
         }
-        auto& out = triangles[tex];
+        std::vector<std::uint32_t>* list = &triangles[tex];
+        if (keep_order) {
+            auto& layer = runs[f.priority];
+            if (layer.empty() || layer.back().first != tex) layer.push_back({tex, {}});
+            list = &layer.back().second;
+        }
+        auto& out = *list;
         for (std::uint32_t i = 1; i + 1 < p.size(); ++i) out.insert(out.end(), {base, base + i, base + i + 1});
     }
 
@@ -199,10 +208,16 @@ struct Builder {
     }
 
     void finish() {
-        for (auto& [tex, list] : triangles) {
-            if (list.empty()) continue;
+        const auto add = [this](int tex, const std::vector<std::uint32_t>& list) {
+            if (list.empty()) return;
             mesh.batches.push_back({std::uint32_t(mesh.indices.size()), std::uint32_t(list.size()), tex});
             mesh.indices.insert(mesh.indices.end(), list.begin(), list.end());
+        };
+        if (keep_order) {
+            for (const auto& [priority, layer] : runs)
+                for (const auto& [tex, list] : layer) add(tex, list);
+        } else {
+            for (const auto& [tex, list] : triangles) add(tex, list);
         }
     }
 
@@ -212,9 +227,9 @@ struct Builder {
 }  // namespace
 
 ModelMesh build_model_mesh(const openflight::Model& model, const ExternalLoader& load, const TextureLoader& textures,
-                           double max_significant_size, bool bake_textures) {
+                           double max_significant_size, bool bake_textures, bool keep_face_order) {
     ModelMesh mesh;
-    Builder b{load, textures, max_significant_size, bake_textures, mesh, {}, {}, {}, {}, {}};
+    Builder b{load, textures, max_significant_size, bake_textures, keep_face_order, mesh, {}, {}, {}, {}, {}, {}};
     b.walk(model, "", model.nodes, kIdentity, 0);
     b.finish();
     if (bake_textures) mesh.textures.clear();

@@ -360,7 +360,9 @@ struct ModelLayer::Impl {
         const fs::path dir = path.parent_path();
         const int tex_size = std::min(512, options.max_texture_size);
         const TextureLoader textures = [this, dir, tex_size](const std::string& p) { return texture(dir, p, tex_size); };
-        ModelMesh mesh = build_model_mesh(model, {}, textures);
+        // Markings lie on the same plane as the pavement under them and are
+        // drawn after it, so the face order is kept.
+        ModelMesh mesh = build_model_mesh(model, {}, textures, 0.0, false, true);
 
         // Vertex X and Y are degrees: longitude and latitude, or (as some stores
         // write them with a flat-earth header) offsets from the tile's south-west

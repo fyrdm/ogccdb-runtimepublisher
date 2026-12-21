@@ -56,7 +56,9 @@ struct ModelInstance {
     std::array<float, 9> axes{};
     float distance = 0.0f;  ///< from the camera, metres
     /// Laid on the terrain (tiled 2D models): a renderer should keep it in
-    /// front of the terrain it covers, which may be drawn coarser.
+    /// front of the terrain it covers, which may be drawn coarser, and draw its
+    /// batches in order without depth writes: later faces (markings) lie on
+    /// earlier ones (pavement).
     bool draped = false;
 };
 
