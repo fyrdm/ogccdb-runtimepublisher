@@ -9,7 +9,7 @@ if(OGCCDB_RUNTIME_BUILD_TESTS)
   list(APPEND VCPKG_MANIFEST_FEATURES tests)
 endif()
 
-project(ogccdb-runtimepublisher VERSION 0.1.0 LANGUAGES C CXX)
+project(ogccdb-runtimepublisher VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -21,8 +21,8 @@ endif()
 
 include(GNUInstallDirs)
 
-# While ogccdb-core is 0.x, a minor release may change its API: 0.5 accepts 0.5.z only.
-find_package(ogccdb-core 0.5 CONFIG REQUIRED)
+# While ogccdb-core is 0.x, a minor release may change its API: 0.6 accepts 0.6.z only.
+find_package(ogccdb-core 0.6 CONFIG REQUIRED)
 find_package(Threads REQUIRED)
 
 add_library(ogccdb_runtime
@@ -32,6 +32,8 @@ add_library(ogccdb_runtime
   src/terrain_mesh.cpp
   src/selection.cpp
   src/terrain.cpp
+  src/model_mesh.cpp
+  src/models.cpp
   src/c_api.cpp
 )
 add_library(ogccdb::runtime ALIAS ogccdb_runtime)
@@ -115,6 +117,7 @@ if(OGCCDB_RUNTIME_BUILD_TESTS)
     tests/test_terrain_mesh.cpp
     tests/test_selection.cpp
     tests/test_terrain.cpp
+    tests/test_models.cpp
     tests/test_c_api.c
     tests/test_c_api.cpp
   )

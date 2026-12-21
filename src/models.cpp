@@ -1,0 +1,546 @@
+#include "ogccdb/runtime/models.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <condition_variable>
+#include <cstdlib>
+#include <deque>
+#include <exception>
+#include <map>
+#include <mutex>
+#include <sstream>
+#include <thread>
+#include <unordered_map>
+#include <variant>
+
+#include "ogccdb/cdb13/lod.hpp"
+#include "ogccdb/cdb13/model_archive.hpp"
+#include "ogccdb/cdb13/model_path.hpp"
+#include "ogccdb/cdb13/model_store.hpp"
+#include "ogccdb/cdb13/store.hpp"
+#include "ogccdb/cdb13/tile_path.hpp"
+#include "ogccdb/cdb13/vector.hpp"
+#include "ogccdb/openflight/openflight.hpp"
+#include "ogccdb/runtime/geodesy.hpp"
+#include "ogccdb/runtime/tile_tree.hpp"
+
+namespace fs = std::filesystem;
+
+namespace ogccdb::runtime {
+
+namespace {
+
+// ---- attribute values -------------------------------------------------------
+
+std::optional<double> as_number(const cdb13::FieldValue& v) {
+    if (const auto* i = std::get_if<std::int64_t>(&v)) return double(*i);
+    if (const auto* d = std::get_if<double>(&v)) return *d;
+    if (const auto* s = std::get_if<std::string>(&v)) {
+        char* end = nullptr;
+        const double d = std::strtod(s->c_str(), &end);
+        if (end != s->c_str()) return d;
+    }
+    return std::nullopt;
+}
+std::string as_text(const cdb13::FieldValue& v) {
+    if (const auto* s = std::get_if<std::string>(&v)) {
+        std::string t = *s;
+        while (!t.empty() && (t.back() == ' ' || t.back() == '\0')) t.pop_back();
+        return t;
+    }
+    return {};
+}
+bool as_bool(const cdb13::FieldValue& v) {
+    if (const auto* b = std::get_if<bool>(&v)) return *b;
+    if (const auto* i = std::get_if<std::int64_t>(&v)) return *i != 0;
+    if (const auto* s = std::get_if<std::string>(&v)) return !s->empty() && (*s)[0] != 'F' && (*s)[0] != 'f' && (*s)[0] != '0' && (*s)[0] != 'N' && (*s)[0] != 'n' && (*s)[0] != ' ';
+    return false;
+}
+
+/// Looks up attributes of the features of one tile: the instance-level column
+/// if the tile has it, else the class-level value of the feature's class
+/// (CDB 1.3 Vol 1 §10.7.1.2). The class rows are indexed once.
+class Attributes {
+public:
+    explicit Attributes(const cdb13::VectorTile& t) : t_(t) {
+        for (std::size_t i = 0; i < t.fields.size(); ++i) instance_[t.fields[i].name] = i;
+        for (std::size_t i = 0; i < t.class_fields.size(); ++i) class_[t.class_fields[i].name] = i;
+        const auto cnam = instance_.find("CNAM");
+        cnam_column_ = cnam == instance_.end() ? -1 : int(cnam->second);
+        const auto key = class_.find("CNAM");
+        if (key != class_.end())
+            for (std::size_t r = 0; r < t.classes.size(); ++r) rows_.emplace(as_text(t.classes[r][key->second]), r);
+    }
+    bool has(const char* name) const { return instance_.count(name) || class_.count(name); }
+    const cdb13::FieldValue* get(std::size_t feature, const char* name) const {
+        const auto i = instance_.find(name);
+        if (i != instance_.end()) {
+            const cdb13::FieldValue& v = t_.features[feature].values[i->second];
+            if (!std::holds_alternative<std::monostate>(v) && !(std::holds_alternative<std::string>(v) && as_text(v).empty()))
+                return &v;
+        }
+        const auto c = class_.find(name);
+        if (c == class_.end() || cnam_column_ < 0) return nullptr;
+        const auto row = rows_.find(as_text(t_.features[feature].values[std::size_t(cnam_column_)]));
+        if (row == rows_.end()) return nullptr;
+        const cdb13::FieldValue& v = t_.classes[row->second][c->second];
+        return std::holds_alternative<std::monostate>(v) ? nullptr : &v;
+    }
+    std::optional<double> number(std::size_t f, const char* name) const {
+        const auto* v = get(f, name);
+        return v ? as_number(*v) : std::nullopt;
+    }
+    std::string text(std::size_t f, const char* name) const {
+        const auto* v = get(f, name);
+        return v ? as_text(*v) : std::string();
+    }
+
+private:
+    const cdb13::VectorTile& t_;
+    std::unordered_map<std::string, std::size_t> instance_, class_, rows_;
+    int cnam_column_ = -1;
+};
+
+// ---- loaded things ------------------------------------------------------------
+
+enum State { kIdle = 0, kLoading = 1, kReady = 2, kFailed = 3 };
+
+/// A model to load: its key says where it is.
+struct ModelSlot {
+    bool geospecific = true;
+    cdb13::ModelId id;
+    cdb13::TileAddress tile;  // archive tile of a geospecific model
+    std::atomic<int> state{kIdle};
+    std::shared_ptr<const ModelMesh> mesh;  // set before state becomes kReady
+    std::atomic<std::uint64_t> last_used{0};
+};
+
+struct Point {
+    double lat = 0, lon = 0;
+    Vec3d position;
+    std::array<float, 9> axes{};
+    float scale = 1.0f;
+    std::shared_ptr<ModelSlot> model;
+};
+
+struct PointTile {
+    std::atomic<int> state{kIdle};
+    std::vector<Point> points;
+};
+
+struct ComponentIndex {
+    cdb13::VectorComponent component;
+    TileSet tiles;  // tiles that hold a point file
+    TileSet tree;   // those and their ancestors
+    bool geotypical_default = false;
+};
+
+struct TileKey {
+    std::size_t component;
+    cdb13::TileAddress tile;
+    bool operator==(const TileKey& o) const { return component == o.component && tile == o.tile; }
+};
+struct TileKeyHash {
+    std::size_t operator()(const TileKey& k) const { return TileAddressHash{}(k.tile) * 31u + k.component; }
+};
+
+struct Job {
+    double priority = 0;
+    std::function<void()> run;
+};
+
+}  // namespace
+
+struct ModelLayer::Impl {
+    fs::path root;
+    std::optional<cdb13::Store> store;
+    GroundHeight ground;
+    ModelLayerOptions options;
+    std::vector<ComponentIndex> components;
+
+    // Shared with the workers, under `m`.
+    mutable std::mutex m;
+    mutable std::condition_variable work_cv, idle_cv;
+    std::deque<Job> jobs;
+    std::size_t running = 0;
+    bool stop = false;
+    std::size_t failed_total = 0;
+    std::string last_error;
+    std::unordered_map<std::string, std::shared_ptr<ModelSlot>> slots;
+
+    // Main thread only.
+    std::unordered_map<TileKey, std::shared_ptr<PointTile>, TileKeyHash> point_tiles;
+    std::vector<ModelInstance> instances;
+    std::uint64_t frame = 0;
+    ModelStats last_stats;
+    std::vector<std::thread> workers;
+
+    // ---- slots ----
+    std::shared_ptr<ModelSlot> slot_for(const std::string& key, const std::function<void(ModelSlot&)>& init) {
+        std::lock_guard<std::mutex> lock(m);
+        auto& s = slots[key];
+        if (!s) {
+            s = std::make_shared<ModelSlot>();
+            init(*s);
+        }
+        return s;
+    }
+
+    void fail(const std::string& what) {
+        std::lock_guard<std::mutex> lock(m);
+        ++failed_total;
+        last_error = what;
+    }
+
+    // ---- jobs ----
+    void enqueue(double priority, std::function<void()> run) {
+        {
+            std::lock_guard<std::mutex> lock(m);
+            jobs.push_back({priority, std::move(run)});
+        }
+        work_cv.notify_one();
+    }
+
+    void worker_loop() {
+        std::unique_lock<std::mutex> lock(m);
+        for (;;) {
+            work_cv.wait(lock, [&] { return stop || !jobs.empty(); });
+            if (stop) return;
+            auto best = std::max_element(jobs.begin(), jobs.end(),
+                                         [](const Job& a, const Job& b) { return a.priority < b.priority; });
+            Job job = std::move(*best);
+            jobs.erase(best);
+            ++running;
+            lock.unlock();
+            job.run();
+            lock.lock();
+            --running;
+            if (jobs.empty() && running == 0) idle_cv.notify_all();
+        }
+    }
+
+    // ---- loading ----
+    void load_model(const std::shared_ptr<ModelSlot>& s) {
+        try {
+            openflight::Model model;
+            ExternalLoader external;
+            if (s->geospecific) {
+                // CDB 1.3 Vol 1 §10.8.1: the geometry archive of the tile at the model's LOD.
+                cdb13::TileFile f;
+                f.tile = s->tile;
+                f.dataset = cdb13::kGSModelGeometry;
+                f.extension = "zip";
+                const fs::path archive = root / cdb13::relative_path(f);
+                f.extension = "flt";
+                const std::string member = cdb13::gsmodel_file_name(f, s->id);
+                model = openflight::read_openflight(cdb13::read_model_archive_member(archive, member), member);
+            } else {
+                const auto path = cdb13::find_gtmodel(root, s->id);
+                if (!path) throw std::runtime_error("model " + s->id.modl + " is not in the GTModel library");
+                model = openflight::read_openflight(*path);
+                const fs::path dir = path->parent_path();
+                external = [dir](const std::string& p) -> std::optional<openflight::Model> {
+                    std::string q = p;
+                    std::replace(q.begin(), q.end(), '\\', '/');
+                    try {
+                        return openflight::read_openflight(dir / q);
+                    } catch (const std::exception&) {
+                        return std::nullopt;
+                    }
+                };
+            }
+            s->mesh = std::make_shared<const ModelMesh>(build_model_mesh(model, external));
+            s->state.store(kReady, std::memory_order_release);
+        } catch (const std::exception& e) {
+            s->state.store(kFailed, std::memory_order_release);
+            fail(e.what());
+        }
+    }
+
+    void load_points(std::size_t ci, const cdb13::TileAddress& tile, const std::shared_ptr<PointTile>& out) {
+        try {
+            const ComponentIndex& c = components[ci];
+            const auto t = store->read_vector(tile, c.component);
+            if (t && !t->features.empty()) {
+                const Attributes a(*t);
+                if (a.has("MODL")) {
+                    out->points.reserve(t->features.size());
+                    for (std::size_t i = 0; i < t->features.size(); ++i) add_point(*t, a, i, c, out->points);
+                }
+            }
+            out->state.store(kReady, std::memory_order_release);
+        } catch (const std::exception& e) {
+            out->state.store(kFailed, std::memory_order_release);
+            fail(e.what());
+        }
+    }
+
+    void add_point(const cdb13::VectorTile& t, const Attributes& a, std::size_t i, const ComponentIndex& c,
+                   std::vector<Point>& out) {
+        const cdb13::VectorFeature& f = t.features[i];
+        if (f.points.empty()) return;
+        const std::string modl = a.text(i, "MODL");
+        if (modl.empty()) return;
+        cdb13::ModelId id;
+        id.feature_code = a.text(i, "FACC");
+        id.fsc = int(a.number(i, "FSC").value_or(0));
+        id.modl = modl;
+        if (!cdb13::is_valid_feature_code(id.feature_code) || !cdb13::is_valid_model_name(modl)) return;
+        // MODT (CDB 1.3 Vol 1 §10.7.1.1.1): "T" geotypical, "S" geospecific; without it the
+        // dataset says: GSFeature points have geospecific models, GTFeature ones geotypical.
+        const std::string modt = a.text(i, "MODT");
+        const bool geospecific = modt.empty() ? !c.geotypical_default : (modt[0] != 'T' && modt[0] != 't');
+
+        Point p;
+        const cdb13::Position& pos = f.points.front();
+        p.lat = pos.lat;
+        p.lon = pos.lon;
+        // Requirement 108: Z is the height above the terrain unless AHGT says it is absolute.
+        const bool absolute = t.has_z && a.get(i, "AHGT") && as_bool(*a.get(i, "AHGT"));
+        double h = t.has_z ? pos.z : 0.0;
+        if (!absolute) {
+            const auto g = ground ? ground(pos.lat, pos.lon) : std::nullopt;
+            h += g.value_or(0.0);
+        }
+        p.position = geodetic_to_ecef({pos.lat, pos.lon, h});
+        const double ao1 = a.number(i, "AO1").value_or(0.0) * kDegToRad;
+        const Vec3d east = local_east(pos.lat, pos.lon), north = local_north(pos.lat, pos.lon);
+        const Vec3d up = ellipsoid_up(pos.lat, pos.lon);
+        // The model's Y axis points at AO1 degrees clockwise from north (Requirement 108).
+        const Vec3d y = north * std::cos(ao1) + east * std::sin(ao1);
+        const Vec3d x = east * std::cos(ao1) - north * std::sin(ao1);
+        const double sx = a.number(i, "SCALx").value_or(1.0), sy = a.number(i, "SCALy").value_or(1.0),
+                     sz = a.number(i, "SCALz").value_or(1.0);
+        p.scale = float(std::max({std::abs(sx), std::abs(sy), std::abs(sz)}));
+        const Vec3d cols[3] = {x * sx, y * sy, up * sz};
+        for (int k = 0; k < 3; ++k)
+            p.axes[std::size_t(k * 3 + 0)] = float(cols[k].x), p.axes[std::size_t(k * 3 + 1)] = float(cols[k].y),
+            p.axes[std::size_t(k * 3 + 2)] = float(cols[k].z);
+
+        std::string key;
+        if (geospecific) {
+            // The archive is the tile at the model's LOD (MLOD); without one, the point's own.
+            const int mlod = int(a.number(i, "MLOD").value_or(t.tile.lod));
+            const auto at = cdb13::tile_from_latlon(pos.lat, pos.lon, std::min(mlod, cdb13::kMaxLod));
+            if (!at) return;
+            cdb13::TileFile f2;
+            f2.tile = *at;
+            f2.dataset = cdb13::kGSModelGeometry;
+            f2.extension = "flt";
+            key = "S|" + cdb13::gsmodel_file_name(f2, id);
+            p.model = slot_for(key, [&](ModelSlot& s) {
+                s.geospecific = true;
+                s.id = id;
+                s.tile = *at;
+            });
+        } else {
+            key = "T|" + id.feature_code + "|" + std::to_string(id.fsc) + "|" + id.modl;
+            p.model = slot_for(key, [&](ModelSlot& s) {
+                s.geospecific = false;
+                s.id = id;
+            });
+        }
+        out.push_back(std::move(p));
+    }
+
+    // ---- per frame ----
+    struct Emission {
+        std::size_t component;
+        cdb13::TileAddress source;  // tile whose points are drawn
+        cdb13::GeoExtent area;      // only the ones inside this area
+    };
+
+    static Vec3d centre_of(const cdb13::GeoExtent& e) {
+        return geodetic_to_ecef({(e.south + e.north) / 2, (e.west + e.east) / 2, 0.0});
+    }
+
+    void select(std::size_t ci, const cdb13::TileAddress& tile, std::optional<cdb13::TileAddress> fallback,
+                const Camera& cam, double far_distance, std::vector<Emission>& out) const {
+        const ComponentIndex& c = components[ci];
+        const cdb13::GeoExtent e = cdb13::extent(tile);
+        const double mid_lat = (e.south + e.north) / 2;
+        const double width = (e.east - e.west) * std::cos(mid_lat * kDegToRad) * 111320.0;
+        const double height = (e.north - e.south) * 110574.0;
+        const double radius = 0.5 * std::hypot(width, height) + 1000.0;
+        const double d_centre = length(centre_of(e) - cam.position);
+        if (d_centre - radius > far_distance) return;
+        if (c.tiles.count(tile)) fallback = tile;
+        bool refine = false;
+        if (d_centre < 1.5 * std::max(width, height)) {
+            for (const cdb13::TileAddress& k : child_tiles(tile))
+                if (c.tree.count(k)) refine = true;
+        }
+        if (refine) {
+            for (const cdb13::TileAddress& k : child_tiles(tile)) select(ci, k, fallback, cam, far_distance, out);
+        } else if (fallback) {
+            out.push_back({ci, *fallback, e});
+        }
+    }
+};
+
+ModelLayer::ModelLayer(const fs::path& cdb_root, GroundHeight ground, ModelLayerOptions options)
+    : impl_(new Impl) {
+    Impl& d = *impl_;
+    d.store.emplace(cdb13::Store::open(cdb_root));
+    d.root = d.store->root();
+    d.ground = std::move(ground);
+    d.options = options;
+    // Point features that name models: man-made and tree components of the
+    // GSFeature and GTFeature datasets (CDB 1.3 Vol 1 Tables 5-24, 5-25).
+    for (const int dataset : {cdb13::kGSFeature, cdb13::kGTFeature}) {
+        for (const int selector1 : {1, 2}) {
+            const cdb13::VectorComponent comp{dataset, selector1, cdb13::FeatureKind::point};
+            if (!cdb13::is_valid(comp)) continue;
+            ComponentIndex ci;
+            ci.component = comp;
+            ci.geotypical_default = dataset == cdb13::kGTFeature;
+            for (const cdb13::TileFile& f : d.store->list_tiles({dataset, std::nullopt, std::nullopt})) {
+                if (f.extension != "shp" || f.selector1 != selector1 || f.selector2 != cdb13::feature_selector2(comp.kind))
+                    continue;
+                ci.tiles.insert(f.tile);
+                for (std::optional<cdb13::TileAddress> t = f.tile; t; t = cdb13::parent_tile(*t)) {
+                    if (!ci.tree.insert(*t).second) break;
+                }
+            }
+            if (!ci.tiles.empty()) d.components.push_back(std::move(ci));
+        }
+    }
+    const int n = std::max(1, options.worker_threads);
+    for (int i = 0; i < n; ++i) d.workers.emplace_back([this] { impl_->worker_loop(); });
+}
+
+ModelLayer::~ModelLayer() {
+    {
+        std::lock_guard<std::mutex> lock(impl_->m);
+        impl_->stop = true;
+    }
+    impl_->work_cv.notify_all();
+    for (std::thread& t : impl_->workers) t.join();
+}
+
+bool ModelLayer::has_models() const { return !impl_->components.empty(); }
+
+const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const ModelView& view) {
+    Impl& d = *impl_;
+    ++d.frame;
+    d.instances.clear();
+    ModelStats& s = d.last_stats;
+    s = {};
+
+    std::vector<Impl::Emission> picks;
+    for (std::size_t ci = 0; ci < d.components.size(); ++ci) {
+        const bool gt = d.components[ci].geotypical_default;
+        if ((gt && !view.geotypical) || (!gt && !view.geospecific)) continue;
+        // The roots of the tile tree: the coarsest tile of each geocell that holds a tile.
+        for (const cdb13::TileAddress& t : d.components[ci].tree)
+            if (t.lod == cdb13::kMinLod) d.select(ci, t, std::nullopt, camera, view.far_distance, picks);
+    }
+
+    const Frustum frustum = Frustum::from_matrix(camera.projection() * camera.view());
+    struct Wanted {
+        double distance;
+        std::shared_ptr<ModelSlot> slot;
+    };
+    std::vector<Wanted> to_load;
+    std::size_t new_tile_jobs = 0;
+    for (const Impl::Emission& e : picks) {
+        const TileKey key{e.component, e.source};
+        auto& pt = d.point_tiles[key];
+        if (!pt) pt = std::make_shared<PointTile>();
+        if (pt->state.load(std::memory_order_acquire) == kIdle) {
+            if (new_tile_jobs >= 8) continue;
+            ++new_tile_jobs;
+            pt->state.store(kLoading);
+            const double pri = -length(Impl::centre_of(cdb13::extent(e.source)) - camera.position);
+            const std::shared_ptr<PointTile> keep = pt;
+            const std::size_t ci = e.component;
+            const cdb13::TileAddress src = e.source;
+            d.enqueue(pri, [&d, ci, src, keep] { d.load_points(ci, src, keep); });
+            continue;
+        }
+        if (pt->state.load(std::memory_order_acquire) != kReady) continue;
+        ++s.point_tiles;
+        const bool partial = !(e.area.south <= cdb13::extent(e.source).south && e.area.north >= cdb13::extent(e.source).north &&
+                               e.area.west <= cdb13::extent(e.source).west && e.area.east >= cdb13::extent(e.source).east);
+        for (const Point& p : pt->points) {
+            if (partial && !(p.lat >= e.area.south && p.lat < e.area.north && p.lon >= e.area.west && p.lon < e.area.east))
+                continue;
+            const double dist = length(p.position - camera.position);
+            if (dist < view.near_distance || dist > view.far_distance) continue;
+            ++s.points;
+            ModelSlot& slot = *p.model;
+            const int st = slot.state.load(std::memory_order_acquire);
+            slot.last_used.store(d.frame, std::memory_order_relaxed);
+            if (st == kReady) {
+                const ModelMesh& m = *slot.mesh;
+                if (m.indices.empty()) continue;
+                if (!frustum.intersects_sphere(p.position, double(m.radius) * p.scale)) continue;
+                ModelInstance inst;
+                inst.mesh = slot.mesh;
+                inst.position = p.position;
+                inst.axes = p.axes;
+                inst.distance = float(dist);
+                d.instances.push_back(std::move(inst));
+            } else if (st == kIdle) {
+                to_load.push_back({dist, p.model});
+            } else if (st == kLoading) {
+                ++s.waiting_for_model;
+            }
+        }
+    }
+
+    // Models still to load, nearest first (a few hundred a frame).
+    std::sort(to_load.begin(), to_load.end(), [](const Wanted& a, const Wanted& b) { return a.distance < b.distance; });
+    std::size_t queued_now = 0;
+    for (const Wanted& w : to_load) {
+        if (queued_now >= 400) break;
+        int expected = kIdle;
+        if (!w.slot->state.compare_exchange_strong(expected, kLoading)) continue;
+        ++queued_now;
+        const std::shared_ptr<ModelSlot> slot = w.slot;
+        d.enqueue(-w.distance, [&d, slot] { d.load_model(slot); });
+    }
+    s.waiting_for_model += to_load.size();
+
+    std::sort(d.instances.begin(), d.instances.end(),
+              [](const ModelInstance& a, const ModelInstance& b) { return a.distance < b.distance; });
+    if (d.instances.size() > view.max_instances) d.instances.resize(view.max_instances);
+    s.instances = d.instances.size();
+
+    // Drop meshes not used for a while when over the budget.
+    {
+        std::lock_guard<std::mutex> lock(d.m);
+        std::size_t bytes = 0, count = 0;
+        std::vector<ModelSlot*> old;
+        for (auto& [key, slot] : d.slots) {
+            if (slot->state.load() != kReady) continue;
+            bytes += slot->mesh->memory_bytes();
+            ++count;
+            if (slot->last_used.load() + 120 < d.frame) old.push_back(slot.get());
+        }
+        s.meshes = count;
+        if (bytes > d.options.mesh_budget_bytes) {
+            std::sort(old.begin(), old.end(), [](ModelSlot* a, ModelSlot* b) { return a->last_used < b->last_used; });
+            for (ModelSlot* slot : old) {
+                if (bytes <= d.options.mesh_budget_bytes) break;
+                bytes -= slot->mesh->memory_bytes();
+                slot->mesh.reset();
+                slot->state.store(kIdle);
+            }
+        }
+        s.queued = d.jobs.size() + d.running;
+        s.failed_total = d.failed_total;
+        s.last_error = d.last_error;
+    }
+    return d.instances;
+}
+
+ModelStats ModelLayer::stats() const { return impl_->last_stats; }
+
+void ModelLayer::wait_idle() const {
+    std::unique_lock<std::mutex> lock(impl_->m);
+    impl_->idle_cv.wait(lock, [&] { return impl_->jobs.empty() && impl_->running == 0; });
+}
+
+}  // namespace ogccdb::runtime

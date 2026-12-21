@@ -375,6 +375,20 @@ const std::vector<DrawTile>& Terrain::update(const Camera& camera) {
     return d.draw;
 }
 
+std::optional<double> Terrain::ground_height(double lat, double lon) const {
+    Impl& d = *impl_;
+    const std::optional<int> finest = d.index.finest_lod();
+    if (!finest) return std::nullopt;
+    const std::optional<TileAddress> at = cdb13::tile_from_latlon(lat, lon, *finest);
+    if (!at) return std::nullopt;
+    const std::optional<TileAddress> source = d.index.elevation_source(*at);
+    if (!source) return std::nullopt;
+    const auto tile = d.elevation_cache.get(
+        *source, [&](const TileAddress& a) { return cdb13::read_elevation_tile(d.root, a); });
+    if (!tile) return std::nullopt;
+    return sample_height(*tile, lat, lon);
+}
+
 TerrainStats Terrain::stats() const { return impl_->last_stats; }
 
 void Terrain::wait_idle() const {

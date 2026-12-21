@@ -83,6 +83,12 @@ public:
 
     TerrainStats stats() const;
 
+    /// Height above the ellipsoid of the finest elevation data at a position,
+    /// by bilinear interpolation between its posts; nullopt where the store
+    /// has no elevation. May read a tile from disk; safe to call from any
+    /// thread, also while update() runs.
+    std::optional<double> ground_height(double lat, double lon) const;
+
     /// Blocks until no tile is queued or loading (for tests and screenshots).
     void wait_idle() const;
 

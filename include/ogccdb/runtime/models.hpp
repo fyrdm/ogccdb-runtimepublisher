@@ -1,0 +1,88 @@
+#pragma once
+// Placed 3D models over a CDB 1.3 store: the point features of the vector
+// datasets that name a model (MODL), with the models they place. Picks the
+// points near a camera, loads their tiles and models on worker threads and
+// publishes engine-neutral instances (CDB 1.3 Vol 1 §10.7.1.1.1 Requirement
+// 108; models: Vol 1 §8.4 GTModel library, §10.8 GSModel archives).
+#include <array>
+#include <cstddef>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "ogccdb/runtime/model_mesh.hpp"
+#include "ogccdb/runtime/selection.hpp"
+
+namespace ogccdb::runtime {
+
+/// Terrain height above the ellipsoid at a position, if known. Called from
+/// worker threads.
+using GroundHeight = std::function<std::optional<double>(double lat, double lon)>;
+
+struct ModelLayerOptions {
+    int worker_threads = 2;
+    /// Memory for loaded model meshes; unused ones are dropped above it.
+    std::size_t mesh_budget_bytes = std::size_t{256} << 20;
+};
+
+/// What to show this frame.
+struct ModelView {
+    bool geospecific = true;  ///< models of GSFeature points (dataset 100)
+    bool geotypical = true;   ///< models of GTFeature points (dataset 101)
+    double near_distance = 0.0;      ///< metres from the camera
+    double far_distance = 3000.0;
+    std::size_t max_instances = 20000;  ///< the nearest ones are kept
+};
+
+/// One model to draw: `mesh` in its own frame, moved to `position` (ECEF
+/// metres) and turned by `axes`, the images of its X, Y and Z axes in ECEF
+/// (columns, scale and heading included).
+struct ModelInstance {
+    std::shared_ptr<const ModelMesh> mesh;
+    Vec3d position;
+    std::array<float, 9> axes{};
+    float distance = 0.0f;  ///< from the camera, metres
+};
+
+struct ModelStats {
+    std::size_t point_tiles = 0;      ///< point tiles drawn from this frame
+    std::size_t points = 0;           ///< points in range this frame
+    std::size_t instances = 0;        ///< models drawn
+    std::size_t waiting_for_model = 0;///< in range but not loaded yet
+    std::size_t meshes = 0;           ///< loaded models
+    std::size_t queued = 0;
+    std::size_t failed_total = 0;
+    std::string last_error;
+};
+
+class ModelLayer {
+public:
+    /// Opens the CDB Version at `cdb_root` and indexes its point tiles.
+    /// Throws std::runtime_error if it is not a CDB Version.
+    ModelLayer(const std::filesystem::path& cdb_root, GroundHeight ground = {}, ModelLayerOptions options = {});
+    ~ModelLayer();
+    ModelLayer(const ModelLayer&) = delete;
+    ModelLayer& operator=(const ModelLayer&) = delete;
+
+    /// True if the store has point tiles that may place models.
+    bool has_models() const;
+
+    /// Takes in finished work, picks the models to draw and queues the missing
+    /// tiles and models. Call once per frame from one thread. The list stays
+    /// valid until the next call, nearest first.
+    const std::vector<ModelInstance>& update(const Camera& camera, const ModelView& view);
+
+    ModelStats stats() const;
+
+    /// Blocks until nothing is queued or loading (for tests).
+    void wait_idle() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace ogccdb::runtime

@@ -1,0 +1,188 @@
+#include <gtest/gtest.h>
+
+#include <cmath>
+#include <filesystem>
+
+#include "ogccdb/cdb13/model_gen.hpp"
+#include "ogccdb/cdb13/model_store.hpp"
+#include "ogccdb/cdb13/store.hpp"
+#include "ogccdb/cdb13/vector.hpp"
+#include "ogccdb/cdb13/vector_attributes.hpp"
+#include "ogccdb/runtime/geodesy.hpp"
+#include "ogccdb/runtime/model_mesh.hpp"
+#include "ogccdb/runtime/models.hpp"
+
+using namespace ogccdb;
+using namespace ogccdb::runtime;
+namespace fs = std::filesystem;
+
+namespace {
+
+cdb13::FieldDef attr(const char* name) { return cdb13::find_cdb_attribute(name)->field(); }
+
+// Building point (AO1 90: the model's Y axis points east) and a tree point, both
+// 20 m from the camera used below.
+constexpr double kLat = 10.5, kLon = 10.5;
+
+fs::path make_store(const std::string& name) {
+    const fs::path root = fs::temp_directory_path() / ("ogccdb_models_" + name);
+    fs::remove_all(root);
+    cdb13::Store store = cdb13::Store::create(root);
+
+    // A geospecific building: model in the archive of the tile at MLOD 2.
+    const cdb13::GeneratedModel b = cdb13::extruded_building("Box1", {{0, 0}, {20, 0}, {20, 10}, {0, 10}}, 6.0);
+    const auto tile2 = *cdb13::tile_from_latlon(kLat, kLon, 2);
+    cdb13::write_gsmodel_tile(root, tile2, {{{"AL015", 0, "Box1"}, b.model}});
+
+    cdb13::VectorTile gs;
+    gs.tile = *cdb13::tile_from_latlon(kLat, kLon, 3);
+    gs.component = {cdb13::kGSFeature, 1, cdb13::FeatureKind::point};
+    gs.has_z = true;
+    gs.fields = {attr("CNAM"), attr("AO1")};
+    gs.class_fields = {attr("CNAM"), attr("FACC"), attr("FSC"), attr("MODL"), attr("MLOD")};
+    gs.classes = {{std::string("C1"), std::string("AL015"), std::int64_t{0}, std::string("Box1"), std::int64_t{2}}};
+    cdb13::VectorFeature f;
+    f.points = {{kLon, kLat, 0.0}};
+    f.values = {std::string("C1"), 90.0};
+    gs.features = {f};
+    store.write_vector(gs);
+
+    // A geotypical tree from the library, found by its class row.
+    const cdb13::GeneratedModel t = cdb13::simple_tree("Tree08", 8.0, 4.0);
+    cdb13::write_gtmodel(root, {"EC030", 0, "Tree08"}, *cdb13::known_feature_folders("EC030"), t.model,
+                         t.significant_size);
+    cdb13::VectorTile gt;
+    gt.tile = *cdb13::tile_from_latlon(kLat, kLon, 4);
+    gt.component = {cdb13::kGTFeature, 2, cdb13::FeatureKind::point};
+    gt.fields = {attr("CNAM"), attr("AO1")};
+    gt.class_fields = {attr("CNAM"), attr("FACC"), attr("FSC"), attr("MODL")};
+    gt.classes = {{std::string("T1"), std::string("EC030"), std::int64_t{0}, std::string("Tree08")}};
+    cdb13::VectorFeature g;
+    g.points = {{kLon + 0.0001, kLat, 0.0}};
+    g.values = {std::string("T1"), 0.0};
+    gt.features = {g};
+    store.write_vector(gt);
+    return root;
+}
+
+Camera camera_near(double east_m, double height = 40.0) {
+    Camera c;
+    const Vec3d at = geodetic_to_ecef({kLat, kLon, height});
+    c.position = at + local_east(kLat, kLon) * east_m;
+    c.direction = -ellipsoid_up(kLat, kLon);
+    c.up = local_north(kLat, kLon);
+    c.aspect = 1.0;
+    c.near_plane = 1.0;
+    c.far_plane = 1.0e5;
+    return c;
+}
+
+void settle(ModelLayer& layer, const Camera& cam, const ModelView& view) {
+    for (int i = 0; i < 40; ++i) {
+        layer.update(cam, view);
+        layer.wait_idle();
+    }
+}
+
+}  // namespace
+
+TEST(ModelMesh, BuildingBecomesTriangles) {
+    const cdb13::GeneratedModel b = cdb13::extruded_building("Box1", {{0, 0}, {20, 0}, {20, 10}, {0, 10}}, 6.0);
+    const ModelMesh m = build_model_mesh(b.model);
+    // 4 walls and a roof are 5 quads; the floor is not drawn: 10 triangles at least.
+    EXPECT_GE(m.indices.size(), 30u);
+    EXPECT_EQ(m.positions.size(), m.normals.size());
+    EXPECT_EQ(m.positions.size() / 3 * 4, m.colors.size());
+    float top = -1e9f;
+    for (std::size_t i = 2; i < m.positions.size(); i += 3) top = std::max(top, m.positions[i]);
+    EXPECT_NEAR(top, 6.0f, 1e-4f);
+    for (std::size_t i = 0; i < m.normals.size(); i += 3) {
+        const float l = std::sqrt(m.normals[i] * m.normals[i] + m.normals[i + 1] * m.normals[i + 1] +
+                                  m.normals[i + 2] * m.normals[i + 2]);
+        EXPECT_NEAR(l, 1.0f, 1e-4f);
+    }
+    EXPECT_GT(m.radius, 6.0f);
+}
+
+TEST(ModelMesh, EmptyModelGivesEmptyMesh) {
+    openflight::Model empty;
+    EXPECT_TRUE(build_model_mesh(empty).indices.empty());
+}
+
+TEST(Models, PlacesBuildingAndTree) {
+    const fs::path root = make_store("place");
+    ModelLayerOptions o;
+    o.worker_threads = 2;
+    ModelLayer layer(root, [](double, double) { return std::optional<double>(100.0); }, o);
+    ASSERT_TRUE(layer.has_models());
+    ModelView view;
+    view.far_distance = 2000;
+    const Camera cam = camera_near(0.0, 200.0);
+    settle(layer, cam, view);
+    const auto& list = layer.update(cam, view);
+    ASSERT_EQ(list.size(), 2u) << layer.stats().last_error;
+    EXPECT_EQ(layer.stats().failed_total, 0u);
+
+    // Both sit on the terrain (100 m), 100 m under the camera.
+    const ModelInstance* building = nullptr;
+    for (const ModelInstance& i : list) {
+        const Geodetic g = ecef_to_geodetic(i.position);
+        EXPECT_NEAR(g.height, 100.0, 0.01);
+        EXPECT_GT(i.mesh->indices.size(), 0u);
+        if (std::abs(g.lon - kLon) < 1e-9) building = &i;
+    }
+    ASSERT_NE(building, nullptr);
+    // AO1 90 turns the model's Y axis (north) to east.
+    const Vec3d east = local_east(kLat, kLon), north = local_north(kLat, kLon);
+    const Vec3d y{building->axes[3], building->axes[4], building->axes[5]};
+    EXPECT_GT(dot(y, east), 0.999);
+    EXPECT_NEAR(dot(y, north), 0.0, 1e-3);
+    const Vec3d z{building->axes[6], building->axes[7], building->axes[8]};
+    EXPECT_GT(dot(z, ellipsoid_up(kLat, kLon)), 0.999);
+    // nearest first
+    EXPECT_LE(list[0].distance, list[1].distance);
+}
+
+TEST(Models, NearAndFarLimitTheRange) {
+    const fs::path root = make_store("range");
+    ModelLayer layer(root);
+    ModelView view;
+    view.far_distance = 2000;
+    const Camera cam = camera_near(0.0);
+    settle(layer, cam, view);
+    ASSERT_EQ(layer.update(cam, view).size(), 2u);
+    // The camera is 40 m up; the building is 40 m below, the tree 40 m below and 11 m east.
+    view.near_distance = 41;
+    EXPECT_EQ(layer.update(cam, view).size(), 1u);
+    view.near_distance = 0;
+    view.far_distance = 30;
+    EXPECT_EQ(layer.update(cam, view).size(), 0u);
+    view.far_distance = 2000;
+    view.geotypical = false;
+    EXPECT_EQ(layer.update(cam, view).size(), 1u);
+    view.geospecific = false;
+    EXPECT_EQ(layer.update(cam, view).size(), 0u);
+    view.geospecific = view.geotypical = true;
+    view.max_instances = 1;
+    EXPECT_EQ(layer.update(cam, view).size(), 1u);
+}
+
+TEST(Models, MissingModelCountsAsFailedNotCrash) {
+    const fs::path root = make_store("missing");
+    fs::remove_all(root / "GTModel");
+    ModelLayer layer(root);
+    ModelView view;
+    const Camera cam = camera_near(0.0);
+    settle(layer, cam, view);
+    EXPECT_EQ(layer.update(cam, view).size(), 1u);  // the building only
+    EXPECT_GE(layer.stats().failed_total, 1u);
+}
+
+TEST(Models, StoreWithoutVectorsHasNoModels) {
+    const fs::path root = fs::temp_directory_path() / "ogccdb_models_empty";
+    fs::remove_all(root);
+    cdb13::Store::create(root);
+    ModelLayer layer(root);
+    EXPECT_FALSE(layer.has_models());
+    EXPECT_TRUE(layer.update(camera_near(0), {}).empty());
+}

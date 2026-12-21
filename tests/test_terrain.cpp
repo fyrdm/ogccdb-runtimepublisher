@@ -168,3 +168,15 @@ TEST(Terrain, NeighbourGeocellsMeetWithoutAStep) {
     }
     fs::remove_all(root);
 }
+
+TEST(Terrain, GroundHeightComesFromTheFinestElevation) {
+    const fs::path root = make_store();
+    TerrainOptions o;
+    o.worker_threads = 1;
+    Terrain terrain(root, o);
+    // Every post of the test store is 500 m.
+    const auto h = terrain.ground_height(47.5, 8.5);
+    ASSERT_TRUE(h);
+    EXPECT_NEAR(*h, 500.0, 1e-3);
+    EXPECT_FALSE(terrain.ground_height(10.5, 10.5));  // no elevation there
+}
