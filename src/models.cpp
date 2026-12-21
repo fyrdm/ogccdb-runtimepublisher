@@ -14,6 +14,7 @@
 #include <unordered_map>
 #include <variant>
 
+#include "ogccdb/cdb13/lights.hpp"
 #include "ogccdb/cdb13/lod.hpp"
 #include "ogccdb/cdb13/model_archive.hpp"
 #include "ogccdb/cdb13/model_path.hpp"
@@ -139,9 +140,15 @@ int detail_bucket(double pixels) {
     return b;
 }
 
+struct LightPoint {
+    double lat = 0, lon = 0;
+    LightInstance light;  // all but the distance
+};
+
 struct PointTile {
     std::atomic<int> state{kIdle};
     std::vector<Point> points;
+    std::vector<LightPoint> lights;
 };
 
 struct ComponentIndex {
@@ -149,6 +156,7 @@ struct ComponentIndex {
     TileSet tiles;  // tiles that hold a point file
     TileSet tree;   // those and their ancestors
     bool geotypical_default = false;
+    bool lights = false;  // a light point component: points are lights, not models
 };
 
 struct TileKey {
@@ -196,6 +204,8 @@ struct ModelLayer::Impl {
     GroundHeight ground;
     ModelLayerOptions options;
     std::vector<ComponentIndex> components;
+    cdb13::LightTypes light_types;
+    std::unordered_map<int, cdb13::LightLook> looks;  // by LTYP, filled on first use (under `m`)
     TileSet t2d_tiles, t2d_tree;  // tiles with a tiled 2D model file, and their ancestors
     std::unordered_map<cdb13::TileAddress, std::shared_ptr<ModelSlot>, TileAddressHash> t2d_slots;  // main thread
 
@@ -214,6 +224,7 @@ struct ModelLayer::Impl {
     // Main thread only.
     std::unordered_map<TileKey, std::shared_ptr<PointTile>, TileKeyHash> point_tiles;
     std::vector<ModelInstance> instances;
+    std::vector<LightInstance> light_list;
     std::uint64_t frame = 0;
     ModelStats last_stats;
     std::vector<std::thread> workers;
@@ -429,7 +440,10 @@ struct ModelLayer::Impl {
             const auto t = store->read_vector(tile, c.component);
             if (t && !t->features.empty()) {
                 const Attributes a(*t);
-                if (a.has("MODL")) {
+                if (c.lights) {
+                    out->lights.reserve(t->features.size());
+                    for (std::size_t i = 0; i < t->features.size(); ++i) add_light(*t, a, i, out->lights);
+                } else if (a.has("MODL")) {
                     out->points.reserve(t->features.size());
                     for (std::size_t i = 0; i < t->features.size(); ++i) add_point(*t, a, i, c, out->points);
                 }
@@ -439,6 +453,46 @@ struct ModelLayer::Impl {
             out->state.store(kFailed, std::memory_order_release);
             fail(e.what());
         }
+    }
+
+    cdb13::LightLook look_of(int ltyp) {
+        std::lock_guard<std::mutex> lock(m);
+        const auto it = looks.find(ltyp);
+        if (it != looks.end()) return it->second;
+        return looks[ltyp] = cdb13::light_look(light_types, ltyp);
+    }
+
+    void add_light(const cdb13::VectorTile& t, const Attributes& a, std::size_t i, std::vector<LightPoint>& out) {
+        const cdb13::VectorFeature& f = t.features[i];
+        if (f.points.empty()) return;
+        const cdb13::Position& pos = f.points.front();
+        const cdb13::LightLook look = look_of(int(a.number(i, "LTYP").value_or(0)));
+        LightPoint lp;
+        lp.lat = pos.lat;
+        lp.lon = pos.lon;
+        // Requirement 110: with AHGT the Z is absolute, else above the terrain;
+        // without Z the light sits on the terrain (Requirement 109 text).
+        const bool absolute = t.has_z && a.get(i, "AHGT") && as_bool(*a.get(i, "AHGT"));
+        double h = t.has_z && std::abs(pos.z) < 10000.0 ? pos.z : 0.0;
+        if (!absolute) h += (ground ? ground(pos.lat, pos.lon) : std::nullopt).value_or(0.0);
+        LightInstance& l = lp.light;
+        l.position = geodetic_to_ecef({pos.lat, pos.lon, h});
+        const Vec3d up = ellipsoid_up(pos.lat, pos.lon);
+        l.up = {float(up.x), float(up.y), float(up.z)};
+        // Directional lights shine towards AO1, degrees clockwise from north
+        // (Requirement 109); without AO1 they shine all round.
+        if (look.directional && a.get(i, "AO1") && a.number(i, "AO1")) {
+            const double ao1 = *a.number(i, "AO1") * kDegToRad;
+            const Vec3d dir = local_north(pos.lat, pos.lon) * std::cos(ao1) + local_east(pos.lat, pos.lon) * std::sin(ao1);
+            l.direction = {float(dir.x), float(dir.y), float(dir.z)};
+        }
+        l.color = look.color;
+        l.intensity = look.intensity;
+        l.flash_period = look.flash_period;
+        l.slope_angle = look.slope_angle;
+        // LPH: the light's phase, read as milliseconds into its cycle (see docs/DECISIONS.md).
+        l.phase = float(a.number(i, "LPH").value_or(0.0) / 1000.0);
+        out.push_back(lp);
     }
 
     void add_point(const cdb13::VectorTile& t, const Attributes& a, std::size_t i, const ComponentIndex& c,
@@ -578,6 +632,23 @@ ModelLayer::ModelLayer(const fs::path& cdb_root, GroundHeight ground, ModelLayer
             if (!ci.tiles.empty()) d.components.push_back(std::move(ci));
         }
     }
+    // Light points: the airport and environmental light components of the
+    // GSFeature dataset (CDB 1.3 Vol 1 Table 5-24); they place no models.
+    d.light_types = cdb13::LightTypes::for_store(d.root);
+    for (const int selector1 : {4, 5}) {
+        const cdb13::VectorComponent comp{cdb13::kGSFeature, selector1, cdb13::FeatureKind::point};
+        ComponentIndex ci;
+        ci.component = comp;
+        ci.lights = true;
+        for (const cdb13::TileFile& f : d.store->list_tiles({cdb13::kGSFeature, std::nullopt, std::nullopt})) {
+            if (f.extension != "shp" || f.selector1 != selector1 || f.selector2 != cdb13::feature_selector2(comp.kind))
+                continue;
+            ci.tiles.insert(f.tile);
+            for (std::optional<cdb13::TileAddress> t = f.tile; t; t = cdb13::parent_tile(*t))
+                if (!ci.tree.insert(*t).second) break;
+        }
+        if (!ci.tiles.empty()) d.components.push_back(std::move(ci));
+    }
     for (const cdb13::TileFile& f : d.store->list_tiles({cdb13::kT2DModelGeometry, std::nullopt, std::nullopt})) {
         if (f.extension != "flt") continue;
         d.t2d_tiles.insert(f.tile);
@@ -603,17 +674,19 @@ const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const
     Impl& d = *impl_;
     ++d.frame;
     d.instances.clear();
+    d.light_list.clear();
     ModelStats& s = d.last_stats;
     const std::size_t meshes = s.meshes, textures = s.textures;  // counted twice a second, below
     s = {};
 
     std::vector<Impl::Emission> picks;
     for (std::size_t ci = 0; ci < d.components.size(); ++ci) {
-        const bool gt = d.components[ci].geotypical_default;
-        if ((gt && !view.geotypical) || (!gt && !view.geospecific)) continue;
+        const ComponentIndex& c = d.components[ci];
+        if (c.lights ? !view.lights : c.geotypical_default ? !view.geotypical : !view.geospecific) continue;
+        const double range = c.lights ? view.light_distance : view.far_distance;
         // The roots of the tile tree: the coarsest tile of each geocell that holds a tile.
-        for (const cdb13::TileAddress& t : d.components[ci].tree)
-            if (t.lod == cdb13::kMinLod) d.select(ci, t, std::nullopt, camera, view.far_distance, picks);
+        for (const cdb13::TileAddress& t : c.tree)
+            if (t.lod == cdb13::kMinLod) d.select(ci, t, std::nullopt, camera, range, picks);
     }
 
     const Frustum frustum = Frustum::from_matrix(camera.projection() * camera.view());
@@ -645,6 +718,14 @@ const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const
         ++s.point_tiles;
         const bool partial = !(e.area.south <= cdb13::extent(e.source).south && e.area.north >= cdb13::extent(e.source).north &&
                                e.area.west <= cdb13::extent(e.source).west && e.area.east >= cdb13::extent(e.source).east);
+        for (const LightPoint& lp : pt->lights) {
+            if (partial && !(lp.lat >= e.area.south && lp.lat < e.area.north && lp.lon >= e.area.west && lp.lon < e.area.east))
+                continue;
+            const double dist = length(lp.light.position - camera.position);
+            if (dist > view.light_distance || !frustum.intersects_sphere(lp.light.position, 1.0)) continue;
+            d.light_list.push_back(lp.light);
+            d.light_list.back().distance = float(dist);
+        }
         for (const Point& p : pt->points) {
             if (partial && !(p.lat >= e.area.south && p.lat < e.area.north && p.lon >= e.area.west && p.lon < e.area.east))
                 continue;
@@ -746,6 +827,9 @@ const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const
               [](const ModelInstance& a, const ModelInstance& b) { return a.distance < b.distance; });
     if (d.instances.size() > view.max_instances) d.instances.resize(view.max_instances);
     s.instances = d.instances.size();
+    std::sort(d.light_list.begin(), d.light_list.end(),
+              [](const LightInstance& a, const LightInstance& b) { return a.distance < b.distance; });
+    s.lights = d.light_list.size();
 
     // Drop meshes not used for a while when over the budget. The scan visits
     // every loaded model, so it runs twice a second, not every frame.
@@ -792,6 +876,8 @@ const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const
 }
 
 ModelStats ModelLayer::stats() const { return impl_->last_stats; }
+
+const std::vector<LightInstance>& ModelLayer::lights() const { return impl_->light_list; }
 
 void ModelLayer::wait_idle() const {
     std::unique_lock<std::mutex> lock(impl_->m);

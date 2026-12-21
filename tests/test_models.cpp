@@ -452,3 +452,50 @@ TEST(Models, TiledTwoDModelLiesOnTheTerrain) {
     view.tiled_2d = false;
     EXPECT_TRUE(layer.update(cam, view).empty());
 }
+
+// Light points: a runway edge light facing east (AO1 90) 0.2 m above the
+// terrain, and a downtown light with no AO1, all round.
+TEST(Models, LightPointsFromTheirType) {
+    const fs::path root = fs::temp_directory_path() / "ogccdb_models_lights";
+    fs::remove_all(root);
+    cdb13::Store store = cdb13::Store::create(root);
+    cdb13::VectorTile t;
+    t.tile = *cdb13::tile_from_latlon(kLat, kLon, 3);
+    t.component = {cdb13::kGSFeature, 4, cdb13::FeatureKind::point};
+    t.has_z = true;
+    t.fields = {attr("CNAM"), attr("AO1")};
+    t.class_fields = {attr("CNAM"), attr("FACC"), attr("FSC"), attr("LTYP")};
+    t.classes = {{std::string("E"), std::string("GB010"), std::int64_t{0}, std::int64_t{378}},
+                 {std::string("D"), std::string("GB010"), std::int64_t{0}, std::int64_t{267}}};
+    cdb13::VectorFeature edge, town;
+    edge.points = {{kLon, kLat, 0.2}};
+    edge.values = {std::string("E"), 90.0};
+    town.points = {{kLon + 0.0002, kLat, 10.0}};
+    town.values = {std::string("D"), cdb13::FieldValue{}};
+    t.features = {edge, town};
+    store.write_vector(t);
+
+    ModelLayer layer(root, [](double, double) { return std::optional<double>(100.0); });
+    ASSERT_TRUE(layer.has_models());
+    ModelView view;
+    const Camera cam = camera_near(0.0, 200.0);
+    settle(layer, cam, view);
+    layer.update(cam, view);
+    const auto& lights = layer.lights();
+    ASSERT_EQ(lights.size(), 2u) << layer.stats().last_error;
+    EXPECT_EQ(layer.stats().lights, 2u);
+    const LightInstance* e = nullptr;
+    const LightInstance* d = nullptr;
+    for (const LightInstance& l : lights) (std::abs(ecef_to_geodetic(l.position).lon - kLon) < 1e-9 ? e : d) = &l;
+    ASSERT_TRUE(e && d);
+    EXPECT_NEAR(ecef_to_geodetic(e->position).height, 100.2, 0.01);
+    EXPECT_NEAR(ecef_to_geodetic(d->position).height, 110.0, 0.01);
+    const Vec3d dir{e->direction[0], e->direction[1], e->direction[2]};
+    EXPECT_GT(dot(dir, local_east(kLat, kLon)), 0.999);
+    EXPECT_EQ(d->direction[0], 0.0f);
+    EXPECT_LT(d->intensity, 1.0f);
+    view.lights = false;
+    layer.update(cam, view);
+    EXPECT_TRUE(layer.lights().empty());
+    fs::remove_all(root);
+}

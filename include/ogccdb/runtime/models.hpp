@@ -45,6 +45,10 @@ struct ModelView {
     double min_pixels = 2.0;
     /// Tiled 2D models (dataset 310: runways, taxiways, aprons) laid on the terrain.
     bool tiled_2d = true;
+    /// Light points (GSFeature airport and environmental lights), out to
+    /// `light_distance` metres: they are seen much farther than models.
+    bool lights = true;
+    double light_distance = 20000.0;
 };
 
 /// One model to draw: `mesh` in its own frame, moved to `position` (ECEF
@@ -62,6 +66,20 @@ struct ModelInstance {
     bool draped = false;
 };
 
+/// One light point to draw (CDB 1.3 Vol 1 Requirements 109, 110): a point of
+/// light, not a model. Its look comes from its light type (cdb13::light_look).
+struct LightInstance {
+    Vec3d position;                   ///< ECEF metres
+    std::array<float, 3> direction{}; ///< unit ECEF vector it shines along; zero: all round
+    std::array<float, 3> up{};        ///< local up, for slope indicators
+    std::array<std::uint8_t, 3> color{255, 255, 255};
+    float intensity = 1.0f;
+    float flash_period = 0.0f;  ///< seconds; 0 steady
+    float phase = 0.0f;         ///< seconds into the flash cycle at time 0 (LPH)
+    float slope_angle = 0.0f;   ///< degrees; > 0: white above, red below
+    float distance = 0.0f;      ///< from the camera, metres
+};
+
 struct ModelStats {
     std::size_t point_tiles = 0;      ///< point tiles drawn from this frame
     std::size_t points = 0;           ///< points in range this frame
@@ -70,6 +88,7 @@ struct ModelStats {
     std::size_t meshes = 0;           ///< loaded models
     std::size_t textures = 0;         ///< textures the loaded models use
     std::size_t tiled_2d = 0;         ///< tiled 2D model tiles drawn
+    std::size_t lights = 0;           ///< light points drawn
     std::size_t queued = 0;
     std::size_t failed_total = 0;
     std::string last_error;
@@ -84,13 +103,16 @@ public:
     ModelLayer(const ModelLayer&) = delete;
     ModelLayer& operator=(const ModelLayer&) = delete;
 
-    /// True if the store has point tiles that may place models.
+    /// True if the store has point tiles that may place models or lights.
     bool has_models() const;
 
     /// Takes in finished work, picks the models to draw and queues the missing
     /// tiles and models. Call once per frame from one thread. The list stays
     /// valid until the next call, nearest first.
     const std::vector<ModelInstance>& update(const Camera& camera, const ModelView& view);
+
+    /// The light points picked by the last update(), nearest first.
+    const std::vector<LightInstance>& lights() const;
 
     ModelStats stats() const;
 
