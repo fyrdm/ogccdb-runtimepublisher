@@ -21,11 +21,19 @@ for engine plugins and other languages. MIT licence.
   centre, so they stay precise at any zoom. Imagery is cropped to the tile.
 - **Streaming** (`terrain.hpp`): worker threads read and build tiles by priority; decoded
   source tiles are shared and cached; memory budgets drop tiles not drawn lately.
+- **Models** (`models.hpp`, `model_mesh.hpp`): `ModelLayer` finds the point features that
+  name a 3D model (MODL) in the GSFeature and GTFeature datasets, loads the model (a
+  geospecific one from the GSModel archive of its MLOD tile, a geotypical one from the
+  GTModel library), turns the OpenFlight file into a triangle mesh and publishes, per
+  frame, the instances between a near and a far distance of the camera, nearest first.
+  Position and heading follow CDB 1.3 Vol 1 §10.7.1.1.1 Requirement 108 (the terrain
+  height comes from `Terrain::ground_height()`). Models are drawn without their textures
+  for now.
 - **Geodesy** (`geodesy.hpp`): WGS-84 geodetic <-> ECEF.
 
 ## Build
 
-Needs an installed ogccdb-core 0.5 (`cmake --install` of ogccdb-core to a prefix).
+Needs an installed ogccdb-core 0.6 (`cmake --install` of ogccdb-core to a prefix).
 
 ```bash
 cmake -B build -S . -G Ninja -DCMAKE_PREFIX_PATH=$HOME/ogccdb-prefix
@@ -34,7 +42,7 @@ ctest --test-dir build --output-on-failure
 cmake --install build --prefix $HOME/ogccdb-prefix
 ```
 
-Then `find_package(ogccdb-runtimepublisher 0.1 CONFIG REQUIRED)` and link `ogccdb::runtime`.
+Then `find_package(ogccdb-runtimepublisher 0.2 CONFIG REQUIRED)` and link `ogccdb::runtime`.
 
 ## C++ use
 
