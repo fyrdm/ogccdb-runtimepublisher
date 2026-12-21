@@ -52,17 +52,20 @@ struct Builder {
         ny /= l;
         nz /= l;
         openflight::Color c = f.color;
-        if (f.texture >= 0) {
-            ++mesh.textured_faces;
-            // No texture yet: a neutral wall colour instead of glaring white.
-            if (c.r > 235 && c.g > 235 && c.b > 235) c = {185, 180, 170, c.a};
-        }
+        if (f.texture >= 0) ++mesh.textured_faces;
+        // The packed colour is only meaningful when the face carries one; models
+        // that colour from the palette or from a texture give black or white here.
+        // Until those are drawn, show a neutral wall colour instead.
+        const bool dark = int(c.r) + c.g + c.b < 45;
+        const bool white = c.r > 235 && c.g > 235 && c.b > 235;
+        if (dark || (f.texture >= 0 && white)) c = {185, 180, 170, c.a};
         const auto base = std::uint32_t(mesh.positions.size() / 3);
         for (std::size_t i = 0; i < p.size(); ++i) {
             for (int k = 0; k < 3; ++k) mesh.positions.push_back(float(p[i][std::size_t(k)]));
             mesh.normals.insert(mesh.normals.end(), {float(nx), float(ny), float(nz)});
             const openflight::Vertex& v = m.vertices[f.vertices[i]];
-            const openflight::Color vc = (f.texture < 0 && v.color) ? *v.color : c;
+            const bool vertex_ok = f.texture < 0 && v.color && int(v.color->r) + v.color->g + v.color->b >= 45;
+            const openflight::Color vc = vertex_ok ? *v.color : c;
             mesh.colors.insert(mesh.colors.end(), {vc.r, vc.g, vc.b, 255});
             mesh.radius = std::max(mesh.radius, float(std::sqrt(p[i][0] * p[i][0] + p[i][1] * p[i][1] + p[i][2] * p[i][2])));
         }
