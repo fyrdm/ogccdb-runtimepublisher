@@ -27,7 +27,8 @@ struct ModelLayerOptions {
     /// Memory for loaded model meshes and their textures; unused ones are
     /// dropped above it.
     std::size_t mesh_budget_bytes = std::size_t{512} << 20;
-    /// Larger textures are halved until no side is over this.
+    /// Largest texture side kept; a model gets textures no larger than its
+    /// size on screen either.
     int max_texture_size = 1024;
 };
 
@@ -38,6 +39,10 @@ struct ModelView {
     double near_distance = 0.0;      ///< metres from the camera
     double far_distance = 3000.0;
     std::size_t max_instances = 20000;  ///< the nearest ones are kept
+    /// Models smaller than this on screen (bounding sphere diameter, pixels)
+    /// are neither loaded nor drawn. Loaded models get the model LOD and
+    /// texture size their screen size needs, finer as the camera comes closer.
+    double min_pixels = 2.0;
 };
 
 /// One model to draw: `mesh` in its own frame, moved to `position` (ECEF

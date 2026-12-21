@@ -58,8 +58,11 @@ using ExternalLoader = std::function<std::optional<openflight::Model>(const std:
 /// top model file like ExternalLoader's; nullptr if it cannot be loaded.
 using TextureLoader = std::function<std::shared_ptr<const MeshTexture>(const std::string& path)>;
 
-/// Mesh of `model` at its finest level of detail: where sibling LOD nodes
-/// stand for the same thing, only the one that is shown closest is used.
+/// Mesh of `model` at one level of detail: of sibling LOD nodes only one is
+/// used. With `max_significant_size` > 0 it is the coarsest whose
+/// Significant Size is at most that many metres (details smaller than about a
+/// pixel are dropped, CDB 1.3 Vol 6 §6.8.3), or the finest if none is; with 0,
+/// or without Significant Sizes, the one shown closest (smallest switch-out).
 /// Node matrices are applied (CDB 1.3 Vol 6 §6.3.1.2). External references
 /// are followed through `load` (at most 4 levels deep; none without it).
 /// Textures come through `textures` (CDB 1.3 Vol 6 §6.13.4: palette paths are
@@ -70,7 +73,11 @@ using TextureLoader = std::function<std::shared_ptr<const MeshTexture>(const std
 /// is missing) get a neutral wall colour. Transparent faces (> 90 %) and hidden
 /// ones are left out. Faces with more than 3 vertices become fans. Never
 /// throws for odd content: a model with nothing to draw gives an empty mesh.
+///
+/// With `bake_textures`, textured faces take their texture's average colour
+/// instead (one batch, no textures): for models only a few pixels wide.
 ModelMesh build_model_mesh(const openflight::Model& model, const ExternalLoader& load = {},
-                           const TextureLoader& textures = {});
+                           const TextureLoader& textures = {}, double max_significant_size = 0.0,
+                           bool bake_textures = false);
 
 }  // namespace ogccdb::runtime

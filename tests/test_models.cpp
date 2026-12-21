@@ -290,6 +290,14 @@ TEST(ModelMesh, TexturedFacesFormBatches) {
     EXPECT_EQ(mesh.colors[0], 255);
     EXPECT_EQ(mesh.colors[12 + 1], 200);
     EXPECT_LT(mesh.colors[24], 200);
+
+    // Baked: one batch, no textures, the textured face takes the texture's average.
+    const ModelMesh baked = build_model_mesh(m, {}, load, 0.0, true);
+    EXPECT_TRUE(baked.textures.empty());
+    ASSERT_EQ(baked.batches.size(), 1u);
+    EXPECT_EQ(baked.batches[0].texture, -1);
+    EXPECT_EQ(baked.colors[0], 1);
+    EXPECT_EQ(baked.colors[2], 3);
 }
 
 // Vertex colours count only in light modes 1 and 3; a face without a colour is neutral.
@@ -341,4 +349,47 @@ TEST(Models, LoadsGeospecificTexture) {
     EXPECT_EQ(mesh.textures[0]->rgba[0], 200);
     EXPECT_EQ(mesh.textures[0]->rgba[2], 50);
     EXPECT_EQ(layer.stats().textures, 1u);
+}
+
+// Too small on screen, or out of view: neither loaded nor drawn.
+TEST(Models, OnlyVisibleModelsAreLoaded) {
+    const fs::path root = make_store("visible");
+    ModelLayer layer(root);
+    ModelView view;
+    view.far_distance = 1.0e6;
+    view.min_pixels = 1.0e5;  // nothing is that big
+    const Camera cam = camera_near(0.0);
+    settle(layer, cam, view);
+    EXPECT_TRUE(layer.update(cam, view).empty());
+    EXPECT_EQ(layer.stats().meshes, 0u);
+    // Looking up, away from the models.
+    Camera up = cam;
+    up.direction = ellipsoid_up(kLat, kLon);
+    view.min_pixels = 2.0;
+    settle(layer, up, view);
+    EXPECT_TRUE(layer.update(up, view).empty());
+    EXPECT_EQ(layer.stats().meshes, 0u);
+    settle(layer, cam, view);
+    EXPECT_EQ(layer.update(cam, view).size(), 2u);
+}
+
+// With a size limit, the coarsest LOD whose Significant Size is under it.
+TEST(ModelMesh, LodBySignificantSize) {
+    openflight::Model m = textured_triangle("unused.rgb");
+    openflight::Node fine = m.nodes[0].children[0];
+    openflight::Node coarse = fine;
+    coarse.faces.push_back(coarse.faces[0]);  // told apart by the face count
+    openflight::Node lod_fine, lod_coarse;
+    lod_fine.kind = lod_coarse.kind = openflight::Node::Kind::lod;
+    lod_fine.significant_size = 1.0;
+    lod_fine.switch_out = 0;
+    lod_coarse.significant_size = 8.0;
+    lod_coarse.switch_out = 100;
+    lod_fine.children = {fine};
+    lod_coarse.children = {coarse};
+    m.nodes[0].children = {lod_fine, lod_coarse};
+    EXPECT_EQ(build_model_mesh(m).indices.size(), 3u);                   // closest: fine
+    EXPECT_EQ(build_model_mesh(m, {}, {}, 10.0).indices.size(), 6u);     // far: coarse
+    EXPECT_EQ(build_model_mesh(m, {}, {}, 4.0).indices.size(), 3u);      // middle: fine
+    EXPECT_EQ(build_model_mesh(m, {}, {}, 0.5).indices.size(), 3u);      // none fits: finest
 }

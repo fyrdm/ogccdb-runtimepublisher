@@ -46,7 +46,24 @@ std::string folder_of(const std::string& path) {
 struct Builder {
     const ExternalLoader& load;
     const TextureLoader& load_texture;
+    double max_ss;
+    bool bake;
     ModelMesh& mesh;
+    std::map<const MeshTexture*, openflight::Color> average_of;
+
+    openflight::Color average(const MeshTexture& t) {
+        const auto it = average_of.find(&t);
+        if (it != average_of.end()) return it->second;
+        std::uint64_t sum[3] = {0, 0, 0}, n = 0;
+        for (std::size_t i = 0; i + 3 < t.rgba.size(); i += 4) {
+            if (t.rgba[i + 3] < 128) continue;  // cut-out texels
+            for (int k = 0; k < 3; ++k) sum[k] += t.rgba[i + std::size_t(k)];
+            ++n;
+        }
+        openflight::Color c{200, 200, 200, 255};
+        if (n) c = {std::uint8_t(sum[0] / n), std::uint8_t(sum[1] / n), std::uint8_t(sum[2] / n), 255};
+        return average_of[&t] = c;
+    }
     // Mesh texture of each (model, palette index); -1 if it could not be loaded.
     std::map<std::pair<const openflight::Model*, int>, int> texture_of;
     std::map<const MeshTexture*, int> slot_of;
@@ -103,13 +120,20 @@ struct Builder {
         nz /= l;
 
         if (f.texture >= 0) ++mesh.textured_faces;
-        const int tex = texture(m, prefix, f.texture);
+        int tex = texture(m, prefix, f.texture);
+        std::optional<openflight::Color> tint;  // the baked texture's average colour
+        if (bake && tex >= 0) {
+            tint = average(*mesh.textures[std::size_t(tex)]);
+            tex = -1;
+        }
         // Face colour (Vol 6 Annex B, Face Record): with a texture it tints the
         // texture unless "texture white" is set or it is plain black or white.
         openflight::Color c = f.color;
         const bool usable = f.has_color && !is_dark(c);
-        if (tex >= 0) {
+        if (tex >= 0 || tint) {
             if (f.texture_white || !usable || is_white(c)) c = {255, 255, 255, c.a};
+            if (tint) c = {std::uint8_t(c.r * tint->r / 255), std::uint8_t(c.g * tint->g / 255),
+                           std::uint8_t(c.b * tint->b / 255), c.a};
         } else if (!usable || (f.texture >= 0 && is_white(c))) {
             c = {kNeutral.r, kNeutral.g, kNeutral.b, c.a};
         }
@@ -132,10 +156,26 @@ struct Builder {
 
     void walk(const openflight::Model& m, const std::string& prefix, const std::vector<openflight::Node>& nodes,
               const Matrix& parent, int depth) {
-        // Of several LOD nodes under one parent, the one switched in closest.
+        // Of several LOD nodes under one parent: by Significant Size when asked
+        // and known, else the one switched in closest.
         const openflight::Node* best = nullptr;
+        bool sized = max_ss > 0;
         for (const openflight::Node& n : nodes)
-            if (n.kind == openflight::Node::Kind::lod && (!best || n.switch_out < best->switch_out)) best = &n;
+            if (n.kind == openflight::Node::Kind::lod && !(n.significant_size > 0)) sized = false;
+        for (const openflight::Node& n : nodes) {
+            if (n.kind != openflight::Node::Kind::lod) continue;
+            if (!best) {
+                best = &n;
+            } else if (sized) {
+                const bool fits = n.significant_size <= max_ss, best_fits = best->significant_size <= max_ss;
+                if (fits != best_fits ? fits
+                                      : (fits ? n.significant_size > best->significant_size
+                                              : n.significant_size < best->significant_size))
+                    best = &n;
+            } else if (n.switch_out < best->switch_out) {
+                best = &n;
+            }
+        }
         for (const openflight::Node& n : nodes) {
             if (n.kind == openflight::Node::Kind::lod && &n != best) continue;
             Matrix t = parent;
@@ -171,11 +211,13 @@ struct Builder {
 
 }  // namespace
 
-ModelMesh build_model_mesh(const openflight::Model& model, const ExternalLoader& load, const TextureLoader& textures) {
+ModelMesh build_model_mesh(const openflight::Model& model, const ExternalLoader& load, const TextureLoader& textures,
+                           double max_significant_size, bool bake_textures) {
     ModelMesh mesh;
-    Builder b{load, textures, mesh, {}, {}, {}, {}};
+    Builder b{load, textures, max_significant_size, bake_textures, mesh, {}, {}, {}, {}, {}};
     b.walk(model, "", model.nodes, kIdentity, 0);
     b.finish();
+    if (bake_textures) mesh.textures.clear();
     return mesh;
 }
 

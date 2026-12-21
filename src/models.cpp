@@ -114,8 +114,11 @@ struct ModelSlot {
     cdb13::ModelId id;
     cdb13::TileAddress tile;  // archive tile of a geospecific model
     std::atomic<int> state{kIdle};
-    std::shared_ptr<const ModelMesh> mesh;  // set before state becomes kReady
+    std::shared_ptr<const ModelMesh> mesh;  // std::atomic_load/store; set before state becomes kReady
     std::atomic<std::uint64_t> last_used{0};
+    float size = 10.0f;               // radius estimate (metres) of the first point that named it
+    std::atomic<int> detail{0};       // pixel bucket the mesh is (being) built for
+    std::atomic<bool> upgrading{false};
 };
 
 struct Point {
@@ -123,8 +126,16 @@ struct Point {
     Vec3d position;
     std::array<float, 9> axes{};
     float scale = 1.0f;
+    float size = 10.0f;  // bounding radius estimate in metres, scale included
     std::shared_ptr<ModelSlot> model;
 };
+
+// Pixel bucket of a model `pixels` wide on screen: a power of two, 16 to 2048.
+int detail_bucket(double pixels) {
+    int b = 16;
+    while (b < 2048 && b < pixels) b *= 2;
+    return b;
+}
 
 struct PointTile {
     std::atomic<int> state{kIdle};
@@ -252,16 +263,16 @@ struct ModelLayer::Impl {
     // ---- loading ----
     /// Loads the texture a palette path names, relative to `model_dir`, once
     /// for all the models that use it (CDB 1.3 Vol 6 §6.13.4).
-    std::shared_ptr<const MeshTexture> texture(const fs::path& model_dir, const std::string& path) {
+    std::shared_ptr<const MeshTexture> texture(const fs::path& model_dir, const std::string& path, int max_size) {
         const auto where = cdb13::locate_model_texture(root, model_dir, path);
         if (!where) return nullptr;
-        const std::string key = where->file.string() + "|" + where->member;
+        const std::string key = where->file.string() + "|" + where->member + "|" + std::to_string(max_size);
         {
             std::lock_guard<std::mutex> lock(m);
             if (auto hit = textures[key].lock()) return hit;
         }
         try {
-            auto img = fit(openflight::decode_rgb_image(cdb13::read_model_texture(*where), key), options.max_texture_size);
+            auto img = fit(openflight::decode_rgb_image(cdb13::read_model_texture(*where), key), max_size);
             std::lock_guard<std::mutex> lock(m);
             auto& cached = textures[key];
             if (auto other = cached.lock()) return other;  // another worker was faster
@@ -302,11 +313,29 @@ struct ModelLayer::Impl {
                     }
                 };
             }
-            const TextureLoader textures = [this, model_dir](const std::string& p) { return texture(model_dir, p); };
-            s->mesh = std::make_shared<const ModelMesh>(build_model_mesh(model, external, textures));
+            // Detail for the size the model has on screen: textures no larger than
+            // its pixel bucket, and the coarsest model LOD whose dropped details
+            // stay under about 2 pixels.
+            const int detail = std::max(16, s->detail.load());
+            const int tex_size = std::min(detail, options.max_texture_size);
+            const double metres_per_pixel = 2.0 * double(s->size) / double(detail);
+            const TextureLoader textures = [this, model_dir, tex_size](const std::string& p) {
+                return texture(model_dir, p, tex_size);
+            };
+            // Under 64 pixels a model's textures are baked into its colours: one
+            // draw instead of one per texture.
+            auto mesh = std::make_shared<const ModelMesh>(
+                build_model_mesh(model, external, textures, 2.0 * metres_per_pixel, detail < 64));
+            std::lock_guard<std::mutex> lock(m);
+            std::atomic_store(&s->mesh, std::shared_ptr<const ModelMesh>(std::move(mesh)));
             s->state.store(kReady, std::memory_order_release);
+            s->upgrading.store(false);
         } catch (const std::exception& e) {
-            s->state.store(kFailed, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lock(m);
+                if (!std::atomic_load(&s->mesh)) s->state.store(kFailed, std::memory_order_release);
+                s->upgrading.store(false);
+            }
             fail(e.what());
         }
     }
@@ -366,6 +395,10 @@ struct ModelLayer::Impl {
         const double sx = a.number(i, "SCALx").value_or(1.0), sy = a.number(i, "SCALy").value_or(1.0),
                      sz = a.number(i, "SCALz").value_or(1.0);
         p.scale = float(std::max({std::abs(sx), std::abs(sy), std::abs(sz)}));
+        // Size before the model is loaded: its bounding sphere radius (BSR), else
+        // half its height (HGT), else 10 m (CDB 1.3 Vol 1 §5.7.1.3 attributes).
+        const double bsr = a.number(i, "BSR").value_or(0.0), hgt = a.number(i, "HGT").value_or(0.0);
+        p.size = float((bsr > 0 ? bsr : hgt > 0 ? hgt / 2 : 10.0) * p.scale);
         const Vec3d cols[3] = {x * sx, y * sy, up * sz};
         for (int k = 0; k < 3; ++k)
             p.axes[std::size_t(k * 3 + 0)] = float(cols[k].x), p.axes[std::size_t(k * 3 + 1)] = float(cols[k].y),
@@ -386,12 +419,14 @@ struct ModelLayer::Impl {
                 s.geospecific = true;
                 s.id = id;
                 s.tile = *at;
+                s.size = p.size;
             });
         } else {
             key = "T|" + id.feature_code + "|" + std::to_string(id.fsc) + "|" + id.modl;
             p.model = slot_for(key, [&](ModelSlot& s) {
                 s.geospecific = false;
                 s.id = id;
+                s.size = p.size;
             });
         }
         out.push_back(std::move(p));
@@ -495,8 +530,11 @@ const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const
     struct Wanted {
         double distance;
         std::shared_ptr<ModelSlot> slot;
+        int detail;
     };
-    std::vector<Wanted> to_load;
+    // Pixels per metre at 1 m distance.
+    const double pixel_scale = camera.viewport_height / (2.0 * std::tan(camera.fov_y / 2.0));
+    std::vector<Wanted> to_load, upgrades;
     std::size_t new_tile_jobs = 0;
     for (const Impl::Emission& e : picks) {
         const TileKey key{e.component, e.source};
@@ -522,22 +560,29 @@ const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const
                 continue;
             const double dist = length(p.position - camera.position);
             if (dist < view.near_distance || dist > view.far_distance) continue;
+            // Only models in view and big enough to see are wanted (and kept).
+            const double pixels = 2.0 * double(p.size) * pixel_scale / std::max(dist, 1e-3);
+            if (pixels < view.min_pixels) continue;
+            if (!frustum.intersects_sphere(p.position, 2.0 * double(p.size))) continue;
             ++s.points;
             ModelSlot& slot = *p.model;
             const int st = slot.state.load(std::memory_order_acquire);
             slot.last_used.store(d.frame, std::memory_order_relaxed);
+            const int want = detail_bucket(pixels);
             if (st == kReady) {
-                const ModelMesh& m = *slot.mesh;
-                if (m.indices.empty()) continue;
-                if (!frustum.intersects_sphere(p.position, double(m.radius) * p.scale)) continue;
+                const auto mesh = std::atomic_load(&slot.mesh);
+                if (!mesh) continue;
+                if (want > slot.detail.load() && !slot.upgrading.load()) upgrades.push_back({dist, p.model, want});
+                if (mesh->indices.empty()) continue;
+                if (!frustum.intersects_sphere(p.position, double(mesh->radius) * p.scale)) continue;
                 ModelInstance inst;
-                inst.mesh = slot.mesh;
+                inst.mesh = mesh;
                 inst.position = p.position;
                 inst.axes = p.axes;
                 inst.distance = float(dist);
                 d.instances.push_back(std::move(inst));
             } else if (st == kIdle) {
-                to_load.push_back({dist, p.model});
+                to_load.push_back({dist, p.model, want});
             } else if (st == kLoading) {
                 ++s.waiting_for_model;
             }
@@ -557,8 +602,20 @@ const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const
         int expected = kIdle;
         if (!w.slot->state.compare_exchange_strong(expected, kLoading)) continue;
         ++queued_now;
+        w.slot->detail.store(w.detail);
         const std::shared_ptr<ModelSlot> slot = w.slot;
         d.enqueue(-w.distance, [&d, slot] { d.load_model(slot); });
+    }
+    // Loaded models that now look bigger get a finer version (behind new ones).
+    std::sort(upgrades.begin(), upgrades.end(), [](const Wanted& a, const Wanted& b) { return a.distance < b.distance; });
+    for (const Wanted& w : upgrades) {
+        if (queued_now >= std::min<std::size_t>(400, queue_room)) break;
+        bool expected = false;
+        if (!w.slot->upgrading.compare_exchange_strong(expected, true)) continue;
+        ++queued_now;
+        w.slot->detail.store(w.detail);
+        const std::shared_ptr<ModelSlot> slot = w.slot;
+        d.enqueue(-w.distance - 1.0e7, [&d, slot] { d.load_model(slot); });
     }
     s.waiting_for_model += to_load.size();
 
@@ -578,8 +635,10 @@ const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const
         std::unordered_map<const MeshTexture*, std::size_t> users;  // texture -> meshes holding it
         for (auto& [key, slot] : d.slots) {
             if (slot->state.load() != kReady) continue;
-            bytes += slot->mesh->memory_bytes();
-            for (const auto& t : slot->mesh->textures)
+            const auto mesh = std::atomic_load(&slot->mesh);
+            if (!mesh) continue;
+            bytes += mesh->memory_bytes();
+            for (const auto& t : mesh->textures)
                 if (t && users[t.get()]++ == 0) bytes += t->rgba.size();
             ++count;
             if (slot->last_used.load() + 120 < d.frame) old.push_back(slot.get());
@@ -589,10 +648,13 @@ const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const
             std::sort(old.begin(), old.end(), [](ModelSlot* a, ModelSlot* b) { return a->last_used < b->last_used; });
             for (ModelSlot* slot : old) {
                 if (bytes <= d.options.mesh_budget_bytes) break;
-                bytes -= slot->mesh->memory_bytes();
-                for (const auto& t : slot->mesh->textures)
+                if (slot->upgrading.load()) continue;
+                const auto mesh = std::atomic_load(&slot->mesh);
+                bytes -= mesh->memory_bytes();
+                for (const auto& t : mesh->textures)
                     if (t && --users[t.get()] == 0) bytes -= t->rgba.size();
-                slot->mesh.reset();
+                std::atomic_store(&slot->mesh, std::shared_ptr<const ModelMesh>());
+                slot->detail.store(0);
                 slot->state.store(kIdle);
             }
         }
