@@ -5,7 +5,6 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdlib>
-#include <deque>
 #include <exception>
 #include <iterator>
 #include <map>
@@ -188,7 +187,7 @@ struct ModelLayer::Impl {
     // Shared with the workers, under `m`.
     mutable std::mutex m;
     mutable std::condition_variable work_cv, idle_cv;
-    std::deque<Job> jobs;
+    std::vector<Job> jobs;  // a heap: the highest priority on top
     std::size_t running = 0;
     bool stop = false;
     std::size_t failed_total = 0;
@@ -222,10 +221,13 @@ struct ModelLayer::Impl {
     }
 
     // ---- jobs ----
+    static bool by_priority(const Job& a, const Job& b) { return a.priority < b.priority; }
+
     void enqueue(double priority, std::function<void()> run) {
         {
             std::lock_guard<std::mutex> lock(m);
             jobs.push_back({priority, std::move(run)});
+            std::push_heap(jobs.begin(), jobs.end(), by_priority);
         }
         work_cv.notify_one();
     }
@@ -235,10 +237,9 @@ struct ModelLayer::Impl {
         for (;;) {
             work_cv.wait(lock, [&] { return stop || !jobs.empty(); });
             if (stop) return;
-            auto best = std::max_element(jobs.begin(), jobs.end(),
-                                         [](const Job& a, const Job& b) { return a.priority < b.priority; });
-            Job job = std::move(*best);
-            jobs.erase(best);
+            std::pop_heap(jobs.begin(), jobs.end(), by_priority);
+            Job job = std::move(jobs.back());
+            jobs.pop_back();
             ++running;
             lock.unlock();
             job.run();
@@ -478,6 +479,7 @@ const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const
     ++d.frame;
     d.instances.clear();
     ModelStats& s = d.last_stats;
+    const std::size_t meshes = s.meshes, textures = s.textures;  // counted twice a second, below
     s = {};
 
     std::vector<Impl::Emission> picks;
@@ -545,8 +547,13 @@ const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const
     // Models still to load, nearest first (a few hundred a frame).
     std::sort(to_load.begin(), to_load.end(), [](const Wanted& a, const Wanted& b) { return a.distance < b.distance; });
     std::size_t queued_now = 0;
+    std::size_t queue_room;
+    {
+        std::lock_guard<std::mutex> lock(d.m);
+        queue_room = d.jobs.size() < 600 ? 600 - d.jobs.size() : 0;  // a long queue only holds stale wishes
+    }
     for (const Wanted& w : to_load) {
-        if (queued_now >= 400) break;
+        if (queued_now >= std::min<std::size_t>(400, queue_room)) break;
         int expected = kIdle;
         if (!w.slot->state.compare_exchange_strong(expected, kLoading)) continue;
         ++queued_now;
@@ -560,9 +567,12 @@ const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const
     if (d.instances.size() > view.max_instances) d.instances.resize(view.max_instances);
     s.instances = d.instances.size();
 
-    // Drop meshes not used for a while when over the budget.
-    {
-        std::lock_guard<std::mutex> lock(d.m);
+    // Drop meshes not used for a while when over the budget. The scan visits
+    // every loaded model, so it runs twice a second, not every frame.
+    std::lock_guard<std::mutex> lock(d.m);
+    s.meshes = meshes;
+    s.textures = textures;
+    if (d.frame % 30 == 0) {
         std::size_t bytes = 0, count = 0;
         std::vector<ModelSlot*> old;
         std::unordered_map<const MeshTexture*, std::size_t> users;  // texture -> meshes holding it
@@ -589,10 +599,10 @@ const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const
         s.textures = users.size();
         for (auto it = d.textures.begin(); it != d.textures.end();)
             it = it->second.expired() ? d.textures.erase(it) : std::next(it);
-        s.queued = d.jobs.size() + d.running;
-        s.failed_total = d.failed_total;
-        s.last_error = d.last_error;
     }
+    s.queued = d.jobs.size() + d.running;
+    s.failed_total = d.failed_total;
+    s.last_error = d.last_error;
     return d.instances;
 }
 

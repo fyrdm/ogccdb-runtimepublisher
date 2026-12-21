@@ -23,7 +23,7 @@ namespace ogccdb::runtime {
 using GroundHeight = std::function<std::optional<double>(double lat, double lon)>;
 
 struct ModelLayerOptions {
-    int worker_threads = 2;
+    int worker_threads = 4;  ///< loading and decoding (texture images take most)
     /// Memory for loaded model meshes and their textures; unused ones are
     /// dropped above it.
     std::size_t mesh_budget_bytes = std::size_t{512} << 20;
