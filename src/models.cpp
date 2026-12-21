@@ -703,6 +703,7 @@ const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const
             inst.mesh = mesh;
             inst.position = slot->anchor;
             inst.axes = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+            inst.draped = true;
             inst.distance = float(dist);
             d.instances.push_back(std::move(inst));
             ++s.tiled_2d;

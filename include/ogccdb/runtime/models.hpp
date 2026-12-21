@@ -55,6 +55,9 @@ struct ModelInstance {
     Vec3d position;
     std::array<float, 9> axes{};
     float distance = 0.0f;  ///< from the camera, metres
+    /// Laid on the terrain (tiled 2D models): a renderer should keep it in
+    /// front of the terrain it covers, which may be drawn coarser.
+    bool draped = false;
 };
 
 struct ModelStats {
