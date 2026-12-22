@@ -211,22 +211,37 @@ std::shared_ptr<const MeshTexture> fit(openflight::RgbImage img, int max_size) {
 /// at their mean position, with `weight` their count. Only plain lights merge:
 /// steady, all-round, same colour and kind (runway or area); flashing,
 /// directional and slope lights keep their own look and pass through.
+struct MergeScratch {  // kept between frames: allocating these afresh every frame costs more than the merge
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> table;
+    std::vector<Vec3d> position_sum;  // weighted sums, by index in the output
+    std::vector<double> intensity_sum;
+};
+
 void merge_lights(const std::vector<LightInstance>& in, const Mat4d& view_projection, int width, int height,
-                  double cell, std::vector<LightInstance>& out) {
+                  double cell, MergeScratch& scratch, std::vector<LightInstance>& out) {
     out.clear();
-    struct Sum {
-        Vec3d position;
-        double intensity;
-        std::size_t index;
-    };
-    std::unordered_map<std::uint64_t, Sum> cells;
-    cells.reserve(in.size());
+    out.reserve(in.size());
+    // Open-addressing table of cell key -> index in `out` (a plain unordered_map
+    // is several times slower at 100 000 lights a frame). Key 0 means empty.
+    std::size_t size = 16;
+    int shift = 60;
+    while (size < 2 * in.size()) size *= 2, --shift;
+    auto& table = scratch.table;
+    table.assign(size, {0, 0});
+    auto& position_sum = scratch.position_sum;
+    auto& intensity_sum = scratch.intensity_sum;
+    position_sum.clear();
+    intensity_sum.clear();
+    position_sum.reserve(in.size());
+    intensity_sum.reserve(in.size());
     for (const LightInstance& l : in) {
         const bool plain = l.flash_period <= 0.0f && l.slope_angle <= 0.0f && l.direction[0] == 0.0f &&
                            l.direction[1] == 0.0f && l.direction[2] == 0.0f;
         const Vec4d c = view_projection * Vec4d{l.position.x, l.position.y, l.position.z, 1.0};
         if (!plain || c.w <= 0.0) {
             out.push_back(l);
+            position_sum.push_back({});
+            intensity_sum.push_back(0.0);
             continue;
         }
         const double x = (c.x / c.w * 0.5 + 0.5) * width, y = (c.y / c.w * 0.5 + 0.5) * height;
@@ -234,21 +249,25 @@ void merge_lights(const std::vector<LightInstance>& in, const Mat4d& view_projec
         const auto cx = std::uint64_t(std::clamp(x / cell, -1000.0, 60000.0) + 1000.0);
         const auto cy = std::uint64_t(std::clamp(y / cell, -1000.0, 60000.0) + 1000.0);
         const std::uint64_t rgb = (std::uint64_t(l.color[0]) << 16) | (std::uint64_t(l.color[1]) << 8) | l.color[2];
-        const std::uint64_t key = (cx << 40) | (cy << 24) | rgb;
-        // Bit 63 keeps the dim area lights apart from runway-type lights of the same colour.
-        const std::uint64_t full = key | (l.intensity < 0.99f ? (std::uint64_t(1) << 63) : 0);
-        const auto it = cells.find(full);
-        if (it == cells.end()) {
-            cells.emplace(full, Sum{l.position * double(l.weight), double(l.intensity) * l.weight, out.size()});
+        // Bit 62 keeps the key non-zero, bit 63 the dim area lights apart from
+        // runway-type lights of the same colour.
+        const std::uint64_t key =
+            (cx << 40) | (cy << 24) | rgb | (std::uint64_t(1) << 62) | (l.intensity < 0.99f ? (std::uint64_t(1) << 63) : 0);
+        std::size_t slot = std::size_t((key * 0x9E3779B97F4A7C15ull) >> shift);  // the high bits of the product mix all of the key
+        while (table[slot].first != 0 && table[slot].first != key) slot = (slot + 1) & (size - 1);
+        if (table[slot].first == 0) {
+            table[slot] = {key, std::uint32_t(out.size())};
             out.push_back(l);
+            position_sum.push_back(l.position * double(l.weight));
+            intensity_sum.push_back(double(l.intensity) * l.weight);
         } else {
-            Sum& m = it->second;
-            LightInstance& dst = out[m.index];
-            m.position += l.position * double(l.weight);
-            m.intensity += double(l.intensity) * l.weight;
+            const std::uint32_t i = table[slot].second;
+            LightInstance& dst = out[i];
+            position_sum[i] += l.position * double(l.weight);
+            intensity_sum[i] += double(l.intensity) * l.weight;
             dst.weight += l.weight;
-            dst.position = m.position / double(dst.weight);
-            dst.intensity = float(m.intensity / dst.weight);
+            dst.position = position_sum[i] / double(dst.weight);
+            dst.intensity = float(intensity_sum[i] / dst.weight);
             dst.fade = std::max(dst.fade, l.fade);
             dst.distance = std::min(dst.distance, l.distance);
         }
@@ -284,6 +303,8 @@ struct ModelLayer::Impl {
     std::unordered_map<TileKey, std::shared_ptr<PointTile>, TileKeyHash> point_tiles;
     std::vector<ModelInstance> instances;
     std::vector<LightInstance> light_list;
+    std::vector<LightInstance> merged_lights;  // scratch for the merge
+    MergeScratch merge_scratch;
     std::uint64_t frame = 0;
     ModelStats last_stats;
     std::vector<std::thread> workers;
@@ -641,7 +662,7 @@ struct ModelLayer::Impl {
     }
 
     void select(std::size_t ci, const cdb13::TileAddress& tile, std::optional<cdb13::TileAddress> fallback,
-                const Camera& cam, double far_distance, std::vector<Emission>& out) const {
+                const Camera& cam, double far_distance, bool full_detail, std::vector<Emission>& out) const {
         const ComponentIndex& c = components[ci];
         const cdb13::GeoExtent e = cdb13::extent(tile);
         const double mid_lat = (e.south + e.north) / 2;
@@ -659,13 +680,14 @@ struct ModelLayer::Impl {
         bool refine = false;
         const bool close_enough = d_centre < 1.5 * std::max(width, height);
         // Lights exist at some levels only: while no coarser tile holds any,
-        // go down to the first that does, however far the camera is.
-        if (close_enough || (c.lights && !fallback)) {
+        // go down to the first that does, however far the camera is. With
+        // `full_detail` they go down to the finest tile in range regardless.
+        if (close_enough || (c.lights && (full_detail || !fallback))) {
             for (const cdb13::TileAddress& k : child_tiles(tile))
                 if (c.tree.count(k)) refine = true;
         }
         if (refine) {
-            for (const cdb13::TileAddress& k : child_tiles(tile)) select(ci, k, fallback, cam, far_distance, out);
+            for (const cdb13::TileAddress& k : child_tiles(tile)) select(ci, k, fallback, cam, far_distance, full_detail, out);
         } else if (fallback) {
             out.push_back({ci, *fallback, e});
         }
@@ -753,7 +775,7 @@ const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const
         const double range = c.lights ? view.light_distance : view.far_distance;
         // The roots of the tile tree: the coarsest tile of each geocell that holds a tile.
         for (const cdb13::TileAddress& t : c.tree)
-            if (t.lod == cdb13::kMinLod) d.select(ci, t, std::nullopt, camera, range, picks);
+            if (t.lod == cdb13::kMinLod) d.select(ci, t, std::nullopt, camera, range, view.lights_full_detail, picks);
     }
 
     const Frustum frustum = Frustum::from_matrix(camera.projection() * camera.view());
@@ -909,18 +931,25 @@ const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const
         const int h = std::max(camera.viewport_height, 1);
         const int w = std::max(int(std::lround(h * camera.aspect)), 1);
         const Mat4d vp = camera.projection() * camera.view();
-        std::vector<LightInstance> merged;
+        std::vector<LightInstance>& merged = d.merged_lights;
         double cell = view.light_merge_pixels;
+        // Too many to start with: begin with a bigger cell than the wanted one, to save passes.
+        if (d.light_list.size() > view.max_lights)
+            cell *= std::sqrt(double(d.light_list.size()) / double(std::max<std::size_t>(view.max_lights, 1)));
         for (int pass = 0; pass < 8; ++pass) {
-            merge_lights(d.light_list, vp, w, h, cell, merged);
+            merge_lights(d.light_list, vp, w, h, cell, d.merge_scratch, merged);
             if (merged.size() <= view.max_lights) break;
             cell *= std::max(1.5, 1.1 * std::sqrt(double(merged.size()) / double(std::max<std::size_t>(view.max_lights, 1))));
         }
         d.light_list.swap(merged);
     }
-    std::sort(d.light_list.begin(), d.light_list.end(),
-              [](const LightInstance& a, const LightInstance& b) { return a.distance < b.distance; });
-    if (d.light_list.size() > view.max_lights) d.light_list.resize(view.max_lights);  // the nearest stay
+    // Over the cap even after merging (flashing and directional lights do not
+    // merge): the nearest stay. The order of the rest does not matter, lights add up.
+    if (d.light_list.size() > view.max_lights) {
+        std::nth_element(d.light_list.begin(), d.light_list.begin() + std::ptrdiff_t(view.max_lights), d.light_list.end(),
+                         [](const LightInstance& a, const LightInstance& b) { return a.distance < b.distance; });
+        d.light_list.resize(view.max_lights);
+    }
     s.lights = d.light_list.size();
 
     // Drop meshes not used for a while when over the budget. The scan visits
