@@ -499,3 +499,120 @@ TEST(Models, LightPointsFromTheirType) {
     EXPECT_TRUE(layer.lights().empty());
     fs::remove_all(root);
 }
+
+namespace {
+
+// A store with `n` plain all-round lights (type 267) on a line east of
+// (kLat, kLon), `spacing_m` apart, all in one tile.
+fs::path make_light_store(const std::string& name, int n, double spacing_m) {
+    const fs::path root = fs::temp_directory_path() / ("ogccdb_models_" + name);
+    fs::remove_all(root);
+    cdb13::Store store = cdb13::Store::create(root);
+    cdb13::VectorTile t;
+    t.tile = *cdb13::tile_from_latlon(kLat, kLon, 3);
+    t.component = {cdb13::kGSFeature, 4, cdb13::FeatureKind::point};
+    t.has_z = true;
+    t.fields = {attr("CNAM"), attr("AO1")};
+    t.class_fields = {attr("CNAM"), attr("FACC"), attr("FSC"), attr("LTYP")};
+    t.classes = {{std::string("D"), std::string("GB010"), std::int64_t{0}, std::int64_t{267}}};
+    const double deg_per_m = 1.0 / (111320.0 * std::cos(kLat * kDegToRad));
+    for (int i = 0; i < n; ++i) {
+        cdb13::VectorFeature f;
+        f.points = {{kLon + i * spacing_m * deg_per_m, kLat, 10.0}};
+        f.values = {std::string("D"), cdb13::FieldValue{}};
+        t.features.push_back(f);
+    }
+    store.write_vector(t);
+    return root;
+}
+
+Camera high_camera(double height, double east_m = 0.0) {
+    Camera c = camera_near(east_m, height);
+    c.far_plane = 1.0e7;
+    return c;
+}
+
+}  // namespace
+
+// The range is along the ground: a camera 100 km straight above a light, which
+// is 100 km away in a straight line, still sees it inside a 20 km range.
+TEST(Models, LightsStayVisibleFromHighUp) {
+    const fs::path root = make_light_store("lights_high", 1, 0.0);
+    ModelLayer layer(root, [](double, double) { return std::optional<double>(0.0); });
+    ModelView view;
+    view.light_distance = 20000.0;
+    for (const double height : {1000.0, 100000.0, 1.0e6}) {
+        const Camera cam = high_camera(height);
+        settle(layer, cam, view);
+        layer.update(cam, view);
+        EXPECT_EQ(layer.lights().size(), 1u) << "height " << height << ": " << layer.stats().last_error;
+    }
+    // 30 km to the side (ground distance), from the same height: out of range.
+    const Camera aside = high_camera(100000.0, 30000.0);
+    settle(layer, aside, view);
+    layer.update(aside, view);
+    EXPECT_TRUE(layer.lights().empty());
+    fs::remove_all(root);
+}
+
+// A light fades out over the last fifth of the range and is dropped beyond it.
+TEST(Models, LightsFadeAtTheRangeEdge) {
+    const fs::path root = make_light_store("lights_fade", 4, 45.0);  // 0, 45, 90, 135 m east
+    ModelLayer layer(root, [](double, double) { return std::optional<double>(0.0); });
+    ModelView view;
+    view.light_distance = 100.0;
+    view.light_merge_pixels = 0.0;
+    const Camera cam = high_camera(300.0);  // 300 m up, the range is 100 m along the ground
+    settle(layer, cam, view);
+    layer.update(cam, view);
+    const auto& lights = layer.lights();
+    ASSERT_EQ(lights.size(), 3u);  // the one at 135 m is out
+    float faded = 1.0f;
+    for (const LightInstance& l : lights) faded = std::min(faded, l.fade);
+    EXPECT_NEAR(faded, 0.5f, 0.05f);  // the light at 90 m is halfway through the last 20 m
+    fs::remove_all(root);
+}
+
+// Lights that overlap on screen become one light that counts them.
+TEST(Models, LightsOverlappingOnScreenMerge) {
+    const fs::path root = make_light_store("lights_merge", 200, 0.5);  // 100 m of lights, 0.5 m apart
+    ModelLayer layer(root, [](double, double) { return std::optional<double>(0.0); });
+    ModelView view;
+    const Camera far_cam = high_camera(100000.0);
+    settle(layer, far_cam, view);
+    layer.update(far_cam, view);
+    EXPECT_EQ(layer.stats().lights_in_range, 200u);
+    // 100 m seen from 100 km is little over a pixel: one or two cells (it may straddle an edge).
+    ASSERT_LE(layer.lights().size(), 2u);
+    float merged_total = 0.0f;
+    for (const LightInstance& l : layer.lights()) merged_total += l.weight;
+    EXPECT_FLOAT_EQ(merged_total, 200.0f);
+    // Close up they are apart on screen and stay as they are.
+    const Camera near_cam = high_camera(30.0);
+    settle(layer, near_cam, view);
+    layer.update(near_cam, view);
+    EXPECT_GT(layer.lights().size(), 10u);
+    EXPECT_EQ(layer.lights().size(), layer.stats().lights_in_range);  // nothing merged
+    float total = 0.0f;
+    for (const LightInstance& l : layer.lights()) total += l.weight;
+    EXPECT_FLOAT_EQ(total, float(layer.stats().lights_in_range));
+    fs::remove_all(root);
+}
+
+// No more than max_lights are drawn; the merge cell grows to fit them.
+TEST(Models, LightsAreCapped) {
+    const fs::path root = make_light_store("lights_cap", 400, 1.0);  // 400 m of lights
+    ModelLayer layer(root, [](double, double) { return std::optional<double>(0.0); });
+    ModelView view;
+    view.max_lights = 20;
+    const Camera cam = high_camera(1500.0);  // sees about 1.3 km across
+    settle(layer, cam, view);
+    layer.update(cam, view);
+    EXPECT_EQ(layer.stats().lights_in_range, 400u);
+    EXPECT_LE(layer.lights().size(), 20u);
+    EXPECT_GT(layer.lights().size(), 0u);
+    float total = 0.0f;
+    for (const LightInstance& l : layer.lights()) total += l.weight;
+    EXPECT_FLOAT_EQ(total, 400.0f);  // merged, none lost
+    fs::remove_all(root);
+}

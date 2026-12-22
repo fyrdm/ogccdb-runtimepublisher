@@ -140,6 +140,17 @@ int detail_bucket(double pixels) {
     return b;
 }
 
+/// Mean earth radius, for distances along the ground.
+constexpr double kEarthRadius = 6371008.8;
+
+/// Distance along the ground between the points under `a` and `b` (ECEF):
+/// the great circle on a sphere, 0.3% off the ellipsoid, which is enough to
+/// decide what is in range. Heights do not count.
+double ground_distance(Vec3d a, Vec3d b) {
+    const double chord = length(normalize(a) - normalize(b));
+    return 2.0 * kEarthRadius * std::asin(std::min(chord / 2.0, 1.0));
+}
+
 struct LightPoint {
     double lat = 0, lon = 0;
     LightInstance light;  // all but the distance
@@ -194,6 +205,54 @@ std::shared_ptr<const MeshTexture> fit(openflight::RgbImage img, int max_size) {
         img = std::move(half);
     }
     return std::make_shared<const MeshTexture>(std::move(img));
+}
+
+/// Merges lights that fall within one `cell` (pixels) of the screen into one,
+/// at their mean position, with `weight` their count. Only plain lights merge:
+/// steady, all-round, same colour and kind (runway or area); flashing,
+/// directional and slope lights keep their own look and pass through.
+void merge_lights(const std::vector<LightInstance>& in, const Mat4d& view_projection, int width, int height,
+                  double cell, std::vector<LightInstance>& out) {
+    out.clear();
+    struct Sum {
+        Vec3d position;
+        double intensity;
+        std::size_t index;
+    };
+    std::unordered_map<std::uint64_t, Sum> cells;
+    cells.reserve(in.size());
+    for (const LightInstance& l : in) {
+        const bool plain = l.flash_period <= 0.0f && l.slope_angle <= 0.0f && l.direction[0] == 0.0f &&
+                           l.direction[1] == 0.0f && l.direction[2] == 0.0f;
+        const Vec4d c = view_projection * Vec4d{l.position.x, l.position.y, l.position.z, 1.0};
+        if (!plain || c.w <= 0.0) {
+            out.push_back(l);
+            continue;
+        }
+        const double x = (c.x / c.w * 0.5 + 0.5) * width, y = (c.y / c.w * 0.5 + 0.5) * height;
+        // Cell numbers are clamped: a light far off screen still merges with its neighbours.
+        const auto cx = std::uint64_t(std::clamp(x / cell, -1000.0, 60000.0) + 1000.0);
+        const auto cy = std::uint64_t(std::clamp(y / cell, -1000.0, 60000.0) + 1000.0);
+        const std::uint64_t rgb = (std::uint64_t(l.color[0]) << 16) | (std::uint64_t(l.color[1]) << 8) | l.color[2];
+        const std::uint64_t key = (cx << 40) | (cy << 24) | rgb;
+        // Bit 63 keeps the dim area lights apart from runway-type lights of the same colour.
+        const std::uint64_t full = key | (l.intensity < 0.99f ? (std::uint64_t(1) << 63) : 0);
+        const auto it = cells.find(full);
+        if (it == cells.end()) {
+            cells.emplace(full, Sum{l.position * double(l.weight), double(l.intensity) * l.weight, out.size()});
+            out.push_back(l);
+        } else {
+            Sum& m = it->second;
+            LightInstance& dst = out[m.index];
+            m.position += l.position * double(l.weight);
+            m.intensity += double(l.intensity) * l.weight;
+            dst.weight += l.weight;
+            dst.position = m.position / double(dst.weight);
+            dst.intensity = float(m.intensity / dst.weight);
+            dst.fade = std::max(dst.fade, l.fade);
+            dst.distance = std::min(dst.distance, l.distance);
+        }
+    }
 }
 
 }  // namespace
@@ -590,10 +649,18 @@ struct ModelLayer::Impl {
         const double height = (e.north - e.south) * 110574.0;
         const double radius = 0.5 * std::hypot(width, height) + 1000.0;
         const double d_centre = length(centre_of(e) - cam.position);
-        if (d_centre - radius > far_distance) return;
+        // How far the tile is for the range test: lights count along the ground
+        // (see ModelView::light_distance), models in a straight line.
+        const double reach = c.lights ? ground_distance(centre_of(e), cam.position) : d_centre;
+        if (reach - radius > far_distance) return;
         if (c.tiles.count(tile)) fallback = tile;
+        // Which tile holds the points is a level-of-detail choice and stays on
+        // the straight distance: a finer tile only when the camera is near it.
         bool refine = false;
-        if (d_centre < 1.5 * std::max(width, height)) {
+        const bool close_enough = d_centre < 1.5 * std::max(width, height);
+        // Lights exist at some levels only: while no coarser tile holds any,
+        // go down to the first that does, however far the camera is.
+        if (close_enough || (c.lights && !fallback)) {
             for (const cdb13::TileAddress& k : child_tiles(tile))
                 if (c.tree.count(k)) refine = true;
         }
@@ -699,6 +766,11 @@ const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const
     const double pixel_scale = camera.viewport_height / (2.0 * std::tan(camera.fov_y / 2.0));
     std::vector<Wanted> to_load, upgrades;
     std::size_t new_tile_jobs = 0;
+    // Light range along the ground, as chords of the unit sphere: for a ground
+    // distance g the chord is 2 sin(g / 2R). Lights fade over the last fifth.
+    const Vec3d cam_down = normalize(camera.position);
+    const double chord_range = 2.0 * std::sin(std::min(view.light_distance / (2.0 * kEarthRadius), 1.5));
+    const double chord_fade = 2.0 * std::sin(std::min(0.8 * view.light_distance / (2.0 * kEarthRadius), 1.5));
     for (const Impl::Emission& e : picks) {
         const TileKey key{e.component, e.source};
         auto& pt = d.point_tiles[key];
@@ -721,10 +793,13 @@ const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const
         for (const LightPoint& lp : pt->lights) {
             if (partial && !(lp.lat >= e.area.south && lp.lat < e.area.north && lp.lon >= e.area.west && lp.lon < e.area.east))
                 continue;
-            const double dist = length(lp.light.position - camera.position);
-            if (dist > view.light_distance || !frustum.intersects_sphere(lp.light.position, 1.0)) continue;
+            // In range along the ground, not in a straight line (see ModelView::light_distance).
+            const double chord = length(normalize(lp.light.position) - cam_down);
+            if (chord > chord_range || !frustum.intersects_sphere(lp.light.position, 1.0)) continue;
             d.light_list.push_back(lp.light);
-            d.light_list.back().distance = float(dist);
+            LightInstance& li = d.light_list.back();
+            li.distance = float(length(lp.light.position - camera.position));
+            if (chord > chord_fade) li.fade = float((chord_range - chord) / (chord_range - chord_fade));
         }
         for (const Point& p : pt->points) {
             if (partial && !(p.lat >= e.area.south && p.lat < e.area.north && p.lon >= e.area.west && p.lon < e.area.east))
@@ -827,8 +902,25 @@ const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const
               [](const ModelInstance& a, const ModelInstance& b) { return a.distance < b.distance; });
     if (d.instances.size() > view.max_instances) d.instances.resize(view.max_instances);
     s.instances = d.instances.size();
+    s.lights_in_range = d.light_list.size();
+    // Lights that overlap on screen are drawn as one; if there are still too
+    // many, the merge cell grows until they fit.
+    if (!d.light_list.empty() && view.light_merge_pixels > 0.0) {
+        const int h = std::max(camera.viewport_height, 1);
+        const int w = std::max(int(std::lround(h * camera.aspect)), 1);
+        const Mat4d vp = camera.projection() * camera.view();
+        std::vector<LightInstance> merged;
+        double cell = view.light_merge_pixels;
+        for (int pass = 0; pass < 8; ++pass) {
+            merge_lights(d.light_list, vp, w, h, cell, merged);
+            if (merged.size() <= view.max_lights) break;
+            cell *= std::max(1.5, 1.1 * std::sqrt(double(merged.size()) / double(std::max<std::size_t>(view.max_lights, 1))));
+        }
+        d.light_list.swap(merged);
+    }
     std::sort(d.light_list.begin(), d.light_list.end(),
               [](const LightInstance& a, const LightInstance& b) { return a.distance < b.distance; });
+    if (d.light_list.size() > view.max_lights) d.light_list.resize(view.max_lights);  // the nearest stay
     s.lights = d.light_list.size();
 
     // Drop meshes not used for a while when over the budget. The scan visits

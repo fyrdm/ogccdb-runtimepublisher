@@ -46,9 +46,18 @@ struct ModelView {
     /// Tiled 2D models (dataset 310: runways, taxiways, aprons) laid on the terrain.
     bool tiled_2d = true;
     /// Light points (GSFeature airport and environmental lights), out to
-    /// `light_distance` metres: they are seen much farther than models.
+    /// `light_distance` metres: they are seen much farther than models. The
+    /// distance is measured along the ground from the point under the camera,
+    /// not in a straight line, so the lights stay when the camera climbs and
+    /// looks straight down. They fade out over the last fifth of it.
     bool lights = true;
     double light_distance = 20000.0;
+    /// Lights closer together on screen than this many pixels are drawn as
+    /// one light (LightInstance::weight counts them): they would overlap.
+    double light_merge_pixels = 1.5;
+    /// At most this many lights are drawn; if more are in view, the cell above
+    /// grows until they fit.
+    std::size_t max_lights = 60000;
 };
 
 /// One model to draw: `mesh` in its own frame, moved to `position` (ECEF
@@ -78,6 +87,11 @@ struct LightInstance {
     float phase = 0.0f;         ///< seconds into the flash cycle at time 0 (LPH)
     float slope_angle = 0.0f;   ///< degrees; > 0: white above, red below
     float distance = 0.0f;      ///< from the camera, metres
+    /// Lights this one stands for (1: just itself). A merged light sits at the
+    /// mean position of the lights it replaces; a renderer draws its dot larger
+    /// by the square root of this, so the area of the lights adds up.
+    float weight = 1.0f;
+    float fade = 1.0f;          ///< 0..1, towards 0 at the edge of `light_distance`
 };
 
 struct ModelStats {
@@ -88,7 +102,8 @@ struct ModelStats {
     std::size_t meshes = 0;           ///< loaded models
     std::size_t textures = 0;         ///< textures the loaded models use
     std::size_t tiled_2d = 0;         ///< tiled 2D model tiles drawn
-    std::size_t lights = 0;           ///< light points drawn
+    std::size_t lights = 0;           ///< light points drawn (after merging)
+    std::size_t lights_in_range = 0;  ///< light points in range and in view, before merging
     std::size_t queued = 0;
     std::size_t failed_total = 0;
     std::string last_error;
