@@ -616,3 +616,41 @@ TEST(Models, LightsAreCapped) {
     EXPECT_FLOAT_EQ(total, 400.0f);  // merged, none lost
     fs::remove_all(root);
 }
+
+// A coarse tile holds one light, the fine tile below it holds three (CDB 1.3
+// Vol 1 §10.7.1.6.4: the finer tile replaces its parent). From far away the
+// default takes the fine tile; without full detail the coarse one stays.
+TEST(Models, LightsFullDetailFromFarAway) {
+    const fs::path root = fs::temp_directory_path() / "ogccdb_models_lights_detail";
+    fs::remove_all(root);
+    cdb13::Store store = cdb13::Store::create(root);
+    const double deg_per_m = 1.0 / (111320.0 * std::cos(kLat * kDegToRad));
+    for (const int lod : {1, 3}) {
+        cdb13::VectorTile t;
+        t.tile = *cdb13::tile_from_latlon(kLat, kLon, lod);
+        t.component = {cdb13::kGSFeature, 4, cdb13::FeatureKind::point};
+        t.has_z = true;
+        t.fields = {attr("CNAM"), attr("AO1")};
+        t.class_fields = {attr("CNAM"), attr("FACC"), attr("FSC"), attr("LTYP")};
+        t.classes = {{std::string("D"), std::string("GB010"), std::int64_t{0}, std::int64_t{267}}};
+        for (int i = 0; i < (lod == 1 ? 1 : 3); ++i) {
+            cdb13::VectorFeature f;
+            f.points = {{kLon + i * 100.0 * deg_per_m, kLat, 10.0}};
+            f.values = {std::string("D"), cdb13::FieldValue{}};
+            t.features.push_back(f);
+        }
+        store.write_vector(t);
+    }
+    ModelLayer layer(root, [](double, double) { return std::optional<double>(0.0); });
+    ModelView view;
+    view.light_merge_pixels = 0.0;
+    const Camera cam = high_camera(300000.0);
+    settle(layer, cam, view);
+    layer.update(cam, view);
+    EXPECT_EQ(layer.lights().size(), 3u) << layer.stats().last_error;
+    view.lights_full_detail = false;
+    settle(layer, cam, view);
+    layer.update(cam, view);
+    EXPECT_EQ(layer.lights().size(), 1u);
+    fs::remove_all(root);
+}

@@ -52,6 +52,11 @@ struct ModelView {
     /// looks straight down. They fade out over the last fifth of it.
     bool lights = true;
     double light_distance = 20000.0;
+    /// Lights are taken from the finest tile in range however far the camera
+    /// is, so a city keeps its glow from space. Off: like models, the finer
+    /// tile of a CDB level of detail only when the camera is near it, so from
+    /// far away only the few lights of the coarse tiles are left.
+    bool lights_full_detail = true;
     /// Lights closer together on screen than this many pixels are drawn as
     /// one light (LightInstance::weight counts them): they would overlap.
     double light_merge_pixels = 1.5;
@@ -126,7 +131,8 @@ public:
     /// valid until the next call, nearest first.
     const std::vector<ModelInstance>& update(const Camera& camera, const ModelView& view);
 
-    /// The light points picked by the last update(), nearest first.
+    /// The light points picked by the last update(), in no particular order
+    /// (lights add up, so drawing order does not matter).
     const std::vector<LightInstance>& lights() const;
 
     ModelStats stats() const;
