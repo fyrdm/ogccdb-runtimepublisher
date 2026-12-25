@@ -9,7 +9,7 @@ if(OGCCDB_RUNTIME_BUILD_TESTS)
   list(APPEND VCPKG_MANIFEST_FEATURES tests)
 endif()
 
-project(ogccdb-runtimepublisher VERSION 0.4.0 LANGUAGES C CXX)
+project(ogccdb-runtimepublisher VERSION 0.3.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

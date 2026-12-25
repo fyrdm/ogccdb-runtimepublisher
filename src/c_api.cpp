@@ -236,7 +236,7 @@ void ogccdb_rt_default_model_view(ogccdb_rt_model_view* v) {
     v->geospecific = d.geospecific;
     v->geotypical = d.geotypical;
     v->tiled_2d = d.tiled_2d;
-    v->networks = d.networks;
+    v->networks = 1;  // off in ModelView only for programs older than networks
     v->near_distance = d.near_distance;
     v->far_distance = d.far_distance;
     v->network_distance = d.network_distance;
@@ -284,6 +284,7 @@ int ogccdb_rt_models_update(ogccdb_rt_models* m, const ogccdb_rt_camera* c, cons
         ModelView v;
         v.lights = false;  // not in the C API
         v.surfaces_out_of_view = true;
+        v.networks = true;
         if (view) {
             v.geospecific = view->geospecific != 0;
             v.geotypical = view->geotypical != 0;

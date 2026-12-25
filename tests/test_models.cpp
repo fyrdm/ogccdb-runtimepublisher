@@ -768,6 +768,7 @@ TEST(Models, NetworksLieOnTheTerrainInOrder) {
     ModelLayer layer(root, [](double, double) { return std::optional<double>(100.0); });
     EXPECT_TRUE(layer.has_models());
     ModelView view;
+    view.networks = true;
     const Camera cam = camera_near(0.0, 600.0);
     settle(layer, cam, view);
     const std::vector<ModelInstance> first = layer.update(cam, view);

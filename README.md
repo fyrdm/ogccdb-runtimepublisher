@@ -45,7 +45,7 @@ ctest --test-dir build --output-on-failure
 cmake --install build --prefix $HOME/ogccdb-prefix
 ```
 
-Then `find_package(ogccdb-runtimepublisher 0.4 CONFIG REQUIRED)` and link `ogccdb::runtime`.
+Then `find_package(ogccdb-runtimepublisher 0.3 CONFIG REQUIRED)` and link `ogccdb::runtime`.
 
 ## C++ use
 
@@ -103,6 +103,6 @@ repository of its own since 2026-12-16, with its full history.
 
 ## Status
 
-0.4: Elevation, Imagery (one component), 3D models, light points and networks. Consumers:
+0.3.1: Elevation, Imagery (one component), 3D models, light points and networks. Consumers:
 [ogccdb-viewer](https://github.com/fyrdm/ogccdb-viewer) and the engine plugin. Next:
 Imagery components and Vstlm, texture mipmaps.

@@ -63,5 +63,6 @@
   - A finer tile replaces its coarser parent (Vol 1 §10.7.1.6.4), which stays drawn until the finer one is loaded.
   - Water lies under railways, railways under roads, roads under tiled 2D models.
   - Triangles of tiled 2D models are cut too (30 m at least), so that a long runway follows the terrain between its corners. All faces of a tile are cut along one grid and take their height from its points: markings and pavement then share one surface, and markings do not sink into it on uneven ground.
+  - `ModelView::networks` is off by default in C++, so that programs made for 0.3.0 draw what they did; it is on in the C API, which is new. The version is 0.3.1 because nothing that existed changed.
   - The airport network (201 S003) is left out: it repeats the runways and taxiways of the tiled 2D models.
 - 2026-12-25 — `ModelLayer` in the C API (`ogccdb_rt_models_*`). Meshes, textures and placed models carry numbers that stay the same between frames and are not used again, so an engine can keep what it uploaded without comparing contents. Light points are not in the C API yet.

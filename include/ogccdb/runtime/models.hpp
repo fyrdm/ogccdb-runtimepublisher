@@ -46,8 +46,9 @@ struct ModelView {
     /// Tiled 2D models (dataset 310: runways, taxiways, aprons) laid on the terrain.
     bool tiled_2d = true;
     /// Lines and polygons of the network datasets (roads 201, railways 202,
-    /// power lines 203, hydrography 204), out to `network_distance` metres.
-    bool networks = true;
+    /// power lines 203, hydrography 204), out to `network_distance` metres. Off by default, so
+    /// that programs written for 0.3.0 draw what they did.
+    bool networks = false;
     double network_distance = 15000.0;
     /// Return the tiles of surfaces (tiled 2D models, networks) in range
     /// whether they are in view or not, for engines that cull by themselves and
