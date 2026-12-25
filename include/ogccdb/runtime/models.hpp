@@ -3,10 +3,13 @@
 // datasets that name a model (MODL), with the models they place. Picks the
 // points near a camera, loads their tiles and models on worker threads and
 // publishes engine-neutral instances (CDB 1.3 Vol 1 §10.7.1.1.1 Requirement
-// 108; models: Vol 1 §8.4 GTModel library, §10.8 GSModel archives).
+// 108; models: Vol 1 §8.4 GTModel library, §10.8 GSModel archives). Also the
+// surfaces laid on the terrain: tiled 2D models (§10.8.3) and the road, rail,
+// power line and water networks (§10.7.6 - §10.7.9).
 #include <array>
 #include <cstddef>
 #include <filesystem>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -15,12 +18,9 @@
 
 #include "ogccdb/runtime/model_mesh.hpp"
 #include "ogccdb/runtime/selection.hpp"
+#include "ogccdb/runtime/vector_mesh.hpp"
 
 namespace ogccdb::runtime {
-
-/// Terrain height above the ellipsoid at a position, if known. Called from
-/// worker threads.
-using GroundHeight = std::function<std::optional<double>(double lat, double lon)>;
 
 struct ModelLayerOptions {
     int worker_threads = 4;  ///< loading and decoding (texture images take most)
@@ -45,6 +45,14 @@ struct ModelView {
     double min_pixels = 2.0;
     /// Tiled 2D models (dataset 310: runways, taxiways, aprons) laid on the terrain.
     bool tiled_2d = true;
+    /// Lines and polygons of the network datasets (roads 201, railways 202,
+    /// power lines 203, hydrography 204), out to `network_distance` metres.
+    bool networks = true;
+    double network_distance = 15000.0;
+    /// Return the tiles of surfaces (tiled 2D models, networks) in range
+    /// whether they are in view or not, for engines that cull by themselves and
+    /// keep what they uploaded.
+    bool surfaces_out_of_view = false;
     /// Light points (GSFeature airport and environmental lights), out to
     /// `light_distance` metres: they are seen much farther than models. The
     /// distance is measured along the ground from the point under the camera,
@@ -78,6 +86,13 @@ struct ModelInstance {
     /// batches in order without depth writes: later faces (markings) lie on
     /// earlier ones (pavement).
     bool draped = false;
+    /// Order of draped instances where they overlap: a higher one lies on top
+    /// (water 0, railways 1, roads 2, tiled 2D models 3).
+    int drape_order = 0;
+    bool surface = false;  ///< a tile of tiled 2D models or of a network, not a placed model
+    /// Names the placed model or tile: the same in every frame and for every
+    /// level of detail of its mesh.
+    std::uint64_t id = 0;
 };
 
 /// One light point to draw (CDB 1.3 Vol 1 Requirements 109, 110): a point of
@@ -107,6 +122,7 @@ struct ModelStats {
     std::size_t meshes = 0;           ///< loaded models
     std::size_t textures = 0;         ///< textures the loaded models use
     std::size_t tiled_2d = 0;         ///< tiled 2D model tiles drawn
+    std::size_t networks = 0;         ///< network tiles drawn
     std::size_t lights = 0;           ///< light points drawn (after merging)
     std::size_t lights_in_range = 0;  ///< light points in range and in view, before merging
     std::size_t queued = 0;
@@ -123,12 +139,14 @@ public:
     ModelLayer(const ModelLayer&) = delete;
     ModelLayer& operator=(const ModelLayer&) = delete;
 
-    /// True if the store has point tiles that may place models or lights.
+    /// True if the store has point tiles that may place models or lights,
+    /// tiled 2D models or networks.
     bool has_models() const;
 
     /// Takes in finished work, picks the models to draw and queues the missing
     /// tiles and models. Call once per frame from one thread. The list stays
-    /// valid until the next call, nearest first.
+    /// valid until the next call: draped instances first, the lowest
+    /// `drape_order` first, then the others, nearest first.
     const std::vector<ModelInstance>& update(const Camera& camera, const ModelView& view);
 
     /// The light points picked by the last update(), in no particular order

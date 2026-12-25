@@ -3,6 +3,8 @@
 #include <array>
 #include <cmath>
 #include <filesystem>
+#include <map>
+#include <utility>
 
 #include "ogccdb/cdb13/model_archive.hpp"
 #include "ogccdb/cdb13/model_gen.hpp"
@@ -442,7 +444,34 @@ TEST(Models, TiledTwoDModelLiesOnTheTerrain) {
     ASSERT_EQ(list.size(), 1u) << layer.stats().last_error;
     EXPECT_EQ(layer.stats().tiled_2d, 1u);
     const ModelMesh& mesh = *list[0].mesh;
-    ASSERT_EQ(mesh.positions.size(), 9u);
+    // The triangle is cut into pieces of at most 30 m, joined and covering the same area.
+    ASSERT_GT(mesh.positions.size(), 9u);
+    EXPECT_EQ(mesh.positions.size() / 3 * 2, mesh.uvs.size());
+    ASSERT_EQ(mesh.batches.size(), 1u);
+    EXPECT_EQ(mesh.batches[0].count, mesh.indices.size());
+    const auto corner = [&](std::size_t i) {
+        const std::size_t at = mesh.indices[i] * std::size_t{3};
+        return Vec3d{mesh.positions[at], mesh.positions[at + 1], mesh.positions[at + 2]};
+    };
+    double area = 0.0;
+    std::map<std::pair<std::uint32_t, std::uint32_t>, int> edges;
+    for (std::size_t i = 0; i < mesh.indices.size(); i += 3) {
+        area += length(cross(corner(i + 1) - corner(i), corner(i + 2) - corner(i))) / 2;
+        for (std::size_t k = 0; k < 3; ++k) {
+            const std::uint32_t a = mesh.indices[i + k], b = mesh.indices[i + (k + 1) % 3];
+            EXPECT_LE(length(corner(i + k) - corner(i + (k + 1) % 3)), 31.0);
+            ++edges[{std::min(a, b), std::max(a, b)}];
+        }
+    }
+    EXPECT_NEAR(area, 0.5 * 0.002 * 0.002 * 110600.0 * 109450.0, 200.0);
+    double rim = 0.0;  // edges of one triangle only: the outline, no gaps inside
+    for (const auto& [edge, count] : edges) {
+        EXPECT_LE(count, 2);
+        if (count != 1) continue;
+        const auto at = [&](std::uint32_t v) { return Vec3d{mesh.positions[v * 3], mesh.positions[v * 3 + 1], mesh.positions[v * 3 + 2]}; };
+        rim += length(at(edge.first) - at(edge.second));
+    }
+    EXPECT_NEAR(rim, 219.0 + 2 * std::hypot(109.5, 221.2), 3.0);
     for (int v = 0; v < 3; ++v) {
         const Vec3d p = list[0].position + Vec3d{mesh.positions[v * 3], mesh.positions[v * 3 + 1], mesh.positions[v * 3 + 2]};
         const Geodetic g = ecef_to_geodetic(p);
@@ -501,6 +530,67 @@ TEST(Models, LightPointsFromTheirType) {
 }
 
 namespace {
+
+// A marking lies on the pavement under it on uneven ground, although the two are
+// cut into different triangles.
+TEST(Models, MarkingsStayOnThePavement) {
+    const fs::path root = make_store("t2d_markings");
+    cdb13::TileFile f;
+    f.tile = *cdb13::tile_from_latlon(kLat, kLon, 2);
+    f.dataset = cdb13::kT2DModelGeometry;
+    f.extension = "flt";
+    const cdb13::GeoExtent e = cdb13::extent(f.tile);
+    openflight::Model m = textured_triangle("none.rgb");
+    m.textures.clear();
+    m.nodes[0].children[0].faces[0].texture = -1;
+    const double x0 = kLon - e.west, y0 = kLat - e.south;
+    const double xs[6] = {0.0, 0.008, 0.004, 0.0037, 0.0049, 0.0042}, ys[6] = {0.001, 0.002, 0.008, 0.0029, 0.0044, 0.0053};
+    m.vertices.resize(6, m.vertices[0]);
+    for (std::size_t v = 0; v < 6; ++v) m.vertices[v].x = x0 + xs[v], m.vertices[v].y = y0 + ys[v], m.vertices[v].z = 0;
+    auto& faces = m.nodes[0].children[0].faces;
+    faces.push_back(faces[0]);
+    faces[1].priority = 1;
+    for (auto& index : faces[1].vertices) index += 3;
+    const fs::path path = root / cdb13::relative_path(f);
+    fs::create_directories(path.parent_path());
+    openflight::write_openflight(path, m);
+
+    ModelLayer layer(root, [](double lat, double lon) {
+        return std::optional<double>(100.0 + 3.0 * std::sin(lat * 9e3) * std::cos(lon * 7e3));
+    });
+    ModelView view;
+    view.geospecific = view.geotypical = false;
+    view.far_distance = 5000;
+    const Camera cam = camera_near(0.0, 600.0);
+    settle(layer, cam, view);
+    const auto& list = layer.update(cam, view);
+    ASSERT_EQ(list.size(), 1u) << layer.stats().last_error;
+    const ModelMesh& mesh = *list[0].mesh;
+    ASSERT_EQ(mesh.batches.size(), 2u);
+    std::vector<Geodetic> at;
+    double low = 1e9, high = -1e9;
+    for (std::size_t v = 0; v + 2 < mesh.positions.size(); v += 3) {
+        at.push_back(ecef_to_geodetic(list[0].position + Vec3d{mesh.positions[v], mesh.positions[v + 1], mesh.positions[v + 2]}));
+        low = std::min(low, at.back().height), high = std::max(high, at.back().height);
+    }
+    EXPECT_GT(high - low, 3.0);  // the ground is uneven
+    int checked = 0;
+    for (std::uint32_t i = 0; i < mesh.batches[1].count; ++i) {
+        const Geodetic& p = at[mesh.indices[mesh.batches[1].first + i]];
+        for (std::uint32_t k = 0; k < mesh.batches[0].count; k += 3) {
+            const std::uint32_t* t = &mesh.indices[mesh.batches[0].first + k];
+            const Geodetic &a = at[t[0]], &b = at[t[1]], &c = at[t[2]];
+            const double det = (b.lon - a.lon) * (c.lat - a.lat) - (c.lon - a.lon) * (b.lat - a.lat);
+            const double u = ((p.lon - a.lon) * (c.lat - a.lat) - (c.lon - a.lon) * (p.lat - a.lat)) / det;
+            const double w = ((b.lon - a.lon) * (p.lat - a.lat) - (p.lon - a.lon) * (b.lat - a.lat)) / det;
+            if (!(u >= 0 && w >= 0 && u + w <= 1)) continue;
+            EXPECT_NEAR(p.height, a.height + u * (b.height - a.height) + w * (c.height - a.height), 0.005);
+            ++checked;
+            break;
+        }
+    }
+    EXPECT_GT(checked, int(mesh.batches[1].count) * 9 / 10);
+}
 
 // A store with `n` plain all-round lights (type 267) on a line east of
 // (kLat, kLon), `spacing_m` apart, all in one tile.
@@ -653,4 +743,57 @@ TEST(Models, LightsFullDetailFromFarAway) {
     layer.update(cam, view);
     EXPECT_EQ(layer.lights().size(), 1u);
     fs::remove_all(root);
+}
+
+TEST(Models, NetworksLieOnTheTerrainInOrder) {
+    const fs::path root = fs::temp_directory_path() / "ogccdb_models_networks";
+    fs::remove_all(root);
+    cdb13::Store store = cdb13::Store::create(root);
+    const auto write = [&](int dataset, int lod) {
+        cdb13::VectorTile t;
+        t.tile = *cdb13::tile_from_latlon(kLat, kLon, lod);
+        t.component = {dataset, 2, cdb13::FeatureKind::lineal};
+        t.fields = {attr("CNAM"), attr("WGP")};
+        cdb13::VectorFeature f;
+        f.lines = {{{kLon, kLat, 0.0}, {kLon + 0.002, kLat, 0.0}}};
+        f.values = {std::string(), 6.0};
+        t.features = {f};
+        store.write_vector(t);
+    };
+    write(cdb13::kRoadNetwork, 2);
+    write(cdb13::kRoadNetwork, 3);  // replaces the coarser one near the camera
+    write(cdb13::kHydrographyNetwork, 3);
+    write(cdb13::kPowerLineNetwork, 3);
+
+    ModelLayer layer(root, [](double, double) { return std::optional<double>(100.0); });
+    EXPECT_TRUE(layer.has_models());
+    ModelView view;
+    const Camera cam = camera_near(0.0, 600.0);
+    settle(layer, cam, view);
+    const std::vector<ModelInstance> first = layer.update(cam, view);
+    ASSERT_EQ(first.size(), 3u);
+    EXPECT_EQ(layer.stats().networks, 3u);
+    // Draped ones first, water under the road; the power line is not draped.
+    EXPECT_TRUE(first[0].draped && first[1].draped && !first[2].draped);
+    EXPECT_LT(first[0].drape_order, first[1].drape_order);
+    EXPECT_NE(first[0].id, first[1].id);
+    EXPECT_NE(first[0].id, first[2].id);
+    const std::vector<ModelInstance>& again = layer.update(cam, view);
+    for (std::size_t i = 0; i < first.size(); ++i) EXPECT_EQ(again[i].id, first[i].id);
+
+    view.networks = false;
+    EXPECT_TRUE(layer.update(cam, view).empty());
+}
+
+TEST(Models, InstancesKeepTheirId) {
+    ModelLayer layer(make_store("ids"), [](double, double) { return std::optional<double>(0.0); });
+    ModelView view;
+    settle(layer, camera_near(0.0), view);
+    const std::vector<ModelInstance> a = layer.update(camera_near(0.0), view);
+    ASSERT_EQ(a.size(), 2u);
+    EXPECT_NE(a[0].id, a[1].id);
+    // Nearer to the other one: the order changes, the ids go with the models.
+    settle(layer, camera_near(12.0), view);
+    for (const ModelInstance& b : layer.update(camera_near(12.0), view))
+        for (const ModelInstance& o : a) EXPECT_EQ(b.id == o.id, length(b.position - o.position) < 1e-6);
 }

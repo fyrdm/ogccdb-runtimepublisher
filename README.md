@@ -30,6 +30,8 @@ for engine plugins and other languages. MIT licence.
   height comes from `Terrain::ground_height()`). Meshes carry texture coordinates and
   their textures (`.rgb` files, from the GTModel library or the GSModelTexture archives),
   decoded once and shared between models.
+- **Networks** (`vector_mesh.hpp`, through `ModelLayer`): roads, railways, power lines
+  and water (datasets 201 to 204) as meshes laid on the terrain, a tile at a time.
 - **Geodesy** (`geodesy.hpp`): WGS-84 geodetic <-> ECEF.
 
 ## Build
@@ -43,7 +45,7 @@ ctest --test-dir build --output-on-failure
 cmake --install build --prefix $HOME/ogccdb-prefix
 ```
 
-Then `find_package(ogccdb-runtimepublisher 0.2 CONFIG REQUIRED)` and link `ogccdb::runtime`.
+Then `find_package(ogccdb-runtimepublisher 0.4 CONFIG REQUIRED)` and link `ogccdb::runtime`.
 
 ## C++ use
 
@@ -73,6 +75,13 @@ for (int i = 0; i < n; ++i) {
     ogccdb_rt_tile tile;
     ogccdb_rt_get_tile(t, i, &tile);  /* key: geocell_lat/lon, lod, u, r */
 }
+ogccdb_rt_models* m = ogccdb_rt_models_open(t, NULL);  /* 3D models and networks */
+n = ogccdb_rt_models_update(m, &camera, NULL);
+for (int i = 0; i < n; ++i) {
+    ogccdb_rt_instance instance;
+    ogccdb_rt_models_get_instance(m, i, &instance);  /* mesh_id, position, axes */
+}
+ogccdb_rt_models_close(m);
 ogccdb_rt_close(t);
 ```
 
@@ -94,6 +103,6 @@ repository of its own since 2026-12-16, with its full history.
 
 ## Status
 
-0.1: Elevation (primary terrain) and Imagery (one component). Consumers:
-[ogccdb-viewer](https://github.com/fyrdm/ogccdb-viewer) and the engine plugin (first
-version). Next: Imagery components and Vstlm, texture mipmaps.
+0.4: Elevation, Imagery (one component), 3D models, light points and networks. Consumers:
+[ogccdb-viewer](https://github.com/fyrdm/ogccdb-viewer) and the engine plugin. Next:
+Imagery components and Vstlm, texture mipmaps.
