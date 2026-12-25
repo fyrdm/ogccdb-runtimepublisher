@@ -9,7 +9,7 @@ if(OGCCDB_RUNTIME_BUILD_TESTS)
   list(APPEND VCPKG_MANIFEST_FEATURES tests)
 endif()
 
-project(ogccdb-runtimepublisher VERSION 0.3.0 LANGUAGES C CXX)
+project(ogccdb-runtimepublisher VERSION 0.3.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -34,6 +34,7 @@ add_library(ogccdb_runtime
   src/terrain.cpp
   src/model_mesh.cpp
   src/models.cpp
+  src/vector_mesh.cpp
   src/c_api.cpp
 )
 add_library(ogccdb::runtime ALIAS ogccdb_runtime)
@@ -118,6 +119,7 @@ if(OGCCDB_RUNTIME_BUILD_TESTS)
     tests/test_selection.cpp
     tests/test_terrain.cpp
     tests/test_models.cpp
+    tests/test_vector_mesh.cpp
     tests/test_c_api.c
     tests/test_c_api.cpp
   )
