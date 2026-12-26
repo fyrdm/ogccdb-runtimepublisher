@@ -11,6 +11,8 @@
 #include <mutex>
 #include <sstream>
 #include <thread>
+#include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <variant>
 
@@ -27,83 +29,14 @@
 #include "ogccdb/openflight/rgb_image.hpp"
 #include "ogccdb/runtime/geodesy.hpp"
 #include "ogccdb/runtime/tile_tree.hpp"
+#include "ogccdb/runtime/vector_mesh.hpp"
+#include "attributes.hpp"
 
 namespace fs = std::filesystem;
 
 namespace ogccdb::runtime {
 
 namespace {
-
-// ---- attribute values -------------------------------------------------------
-
-std::optional<double> as_number(const cdb13::FieldValue& v) {
-    if (const auto* i = std::get_if<std::int64_t>(&v)) return double(*i);
-    if (const auto* d = std::get_if<double>(&v)) return *d;
-    if (const auto* s = std::get_if<std::string>(&v)) {
-        char* end = nullptr;
-        const double d = std::strtod(s->c_str(), &end);
-        if (end != s->c_str()) return d;
-    }
-    return std::nullopt;
-}
-std::string as_text(const cdb13::FieldValue& v) {
-    if (const auto* s = std::get_if<std::string>(&v)) {
-        std::string t = *s;
-        while (!t.empty() && (t.back() == ' ' || t.back() == '\0')) t.pop_back();
-        return t;
-    }
-    return {};
-}
-bool as_bool(const cdb13::FieldValue& v) {
-    if (const auto* b = std::get_if<bool>(&v)) return *b;
-    if (const auto* i = std::get_if<std::int64_t>(&v)) return *i != 0;
-    if (const auto* s = std::get_if<std::string>(&v)) return !s->empty() && (*s)[0] != 'F' && (*s)[0] != 'f' && (*s)[0] != '0' && (*s)[0] != 'N' && (*s)[0] != 'n' && (*s)[0] != ' ';
-    return false;
-}
-
-/// Looks up attributes of the features of one tile: the instance-level column
-/// if the tile has it, else the class-level value of the feature's class
-/// (CDB 1.3 Vol 1 §10.7.1.2). The class rows are indexed once.
-class Attributes {
-public:
-    explicit Attributes(const cdb13::VectorTile& t) : t_(t) {
-        for (std::size_t i = 0; i < t.fields.size(); ++i) instance_[t.fields[i].name] = i;
-        for (std::size_t i = 0; i < t.class_fields.size(); ++i) class_[t.class_fields[i].name] = i;
-        const auto cnam = instance_.find("CNAM");
-        cnam_column_ = cnam == instance_.end() ? -1 : int(cnam->second);
-        const auto key = class_.find("CNAM");
-        if (key != class_.end())
-            for (std::size_t r = 0; r < t.classes.size(); ++r) rows_.emplace(as_text(t.classes[r][key->second]), r);
-    }
-    bool has(const char* name) const { return instance_.count(name) || class_.count(name); }
-    const cdb13::FieldValue* get(std::size_t feature, const char* name) const {
-        const auto i = instance_.find(name);
-        if (i != instance_.end()) {
-            const cdb13::FieldValue& v = t_.features[feature].values[i->second];
-            if (!std::holds_alternative<std::monostate>(v) && !(std::holds_alternative<std::string>(v) && as_text(v).empty()))
-                return &v;
-        }
-        const auto c = class_.find(name);
-        if (c == class_.end() || cnam_column_ < 0) return nullptr;
-        const auto row = rows_.find(as_text(t_.features[feature].values[std::size_t(cnam_column_)]));
-        if (row == rows_.end()) return nullptr;
-        const cdb13::FieldValue& v = t_.classes[row->second][c->second];
-        return std::holds_alternative<std::monostate>(v) ? nullptr : &v;
-    }
-    std::optional<double> number(std::size_t f, const char* name) const {
-        const auto* v = get(f, name);
-        return v ? as_number(*v) : std::nullopt;
-    }
-    std::string text(std::size_t f, const char* name) const {
-        const auto* v = get(f, name);
-        return v ? as_text(*v) : std::string();
-    }
-
-private:
-    const cdb13::VectorTile& t_;
-    std::unordered_map<std::string, std::size_t> instance_, class_, rows_;
-    int cnam_column_ = -1;
-};
 
 // ---- loaded things ------------------------------------------------------------
 
@@ -112,8 +45,9 @@ enum State { kIdle = 0, kLoading = 1, kReady = 2, kFailed = 3 };
 /// A model to load: its key says where it is.
 struct ModelSlot {
     bool geospecific = true;
-    bool tiled_2d = false;    // a T2DModelGeometry tile (dataset 310): `tile` names it
-    Vec3d anchor;             // tiled 2D: where the mesh's origin is (ECEF)
+    // A tile of a surface layer (`tile` names it) instead of a model.
+    const struct SurfaceLayer* surface = nullptr;
+    Vec3d anchor;             // surfaces: where the mesh's origin is (ECEF)
     cdb13::ModelId id;
     cdb13::TileAddress tile;  // archive tile of a geospecific model
     std::atomic<int> state{kIdle};
@@ -124,7 +58,17 @@ struct ModelSlot {
     std::atomic<bool> upgrading{false};
 };
 
+/// Tiles laid on the terrain, one mesh each: tiled 2D models, or one component
+/// of a network dataset.
+struct SurfaceLayer {
+    std::optional<cdb13::VectorComponent> network;  // none: tiled 2D models (dataset 310)
+    int drape_order = 3;
+    TileSet tiles, tree;  // tiles with a file, and their ancestors
+    std::unordered_map<cdb13::TileAddress, std::shared_ptr<ModelSlot>, TileAddressHash> slots;  // main thread
+};
+
 struct Point {
+    std::uint64_t id = 0;  // ModelInstance::id
     double lat = 0, lon = 0;
     Vec3d position;
     std::array<float, 9> axes{};
@@ -207,6 +151,85 @@ std::shared_ptr<const MeshTexture> fit(openflight::RgbImage img, int max_size) {
     return std::make_shared<const MeshTexture>(std::move(img));
 }
 
+/// Cuts the triangles of a mesh along the lines of a grid of `dx` by `dy` cells
+/// (units of its x and y) and along one diagonal of every cell, so that each
+/// piece lies in one half of one cell. Returns every vertex's place in cells.
+/// Triangles that share an edge stay joined.
+std::vector<std::array<double, 2>> cut_to_grid(ModelMesh& mesh, double dx, double dy) {
+    constexpr double eps = 1e-6;  // cells; closer than this to a line is on it
+    std::vector<std::array<double, 2>> at(mesh.positions.size() / 3);
+    for (std::size_t v = 0; v < at.size(); ++v) at[v] = {mesh.positions[v * 3] / dx, mesh.positions[v * 3 + 1] / dy};
+
+    for (int family = 0; family < 3; ++family) {  // lines of x, of y, of x + y
+        const auto value = [&](std::uint32_t v) {
+            return family == 0 ? at[v][0] : family == 1 ? at[v][1] : at[v][0] + at[v][1];
+        };
+        // Lines are taken in rising order, so an edge is cut the same way in both its triangles.
+        std::unordered_map<std::uint64_t, std::uint32_t> cuts;  // edge -> vertex on it
+        const auto cut = [&](std::uint32_t a, std::uint32_t b, double line) {
+            if (a > b) std::swap(a, b);
+            const auto [it, added] = cuts.emplace((std::uint64_t(a) << 32) | b, std::uint32_t(at.size()));
+            if (added) {
+                const double t = (line - value(a)) / (value(b) - value(a));
+                std::array<double, 2> p{at[a][0] + t * (at[b][0] - at[a][0]), at[a][1] + t * (at[b][1] - at[a][1])};
+                if (family < 2) p[std::size_t(family)] = line;
+                else p[1] = line - p[0];
+                at.push_back(p);
+                const auto mix = [a = a, b = b, t](auto& v, std::size_t n) {
+                    using T = std::decay_t<decltype(v[0])>;
+                    for (std::size_t k = 0; k < n; ++k) {
+                        const double x = v[a * n + k] + t * (double(v[b * n + k]) - v[a * n + k]);
+                        v.push_back(T(std::is_integral_v<T> ? std::round(x) : x));
+                    }
+                };
+                mix(mesh.positions, 3), mix(mesh.normals, 3), mix(mesh.colors, 4), mix(mesh.uvs, 2);
+            }
+            return it->second;
+        };
+        std::vector<std::uint32_t> indices;
+        for (MeshBatch& batch : mesh.batches) {
+            const auto first = std::uint32_t(indices.size());
+            for (std::uint32_t i = 0; i + 2 < batch.count; i += 3) {
+                const std::uint32_t* t = &mesh.indices[batch.first + i];
+                std::vector<std::array<std::uint32_t, 3>> todo{{t[0], t[1], t[2]}};
+                while (!todo.empty()) {
+                    auto [a, b, c] = todo.back();
+                    todo.pop_back();
+                    const double line = std::floor(std::min({value(a), value(b), value(c)}) + eps) + 1;
+                    if (!(std::max({value(a), value(b), value(c)}) > line + eps)) {
+                        indices.insert(indices.end(), {a, b, c});
+                        continue;
+                    }
+                    const auto side = [&](std::uint32_t v) {
+                        return value(v) < line - eps ? -1 : value(v) > line + eps ? 1 : 0;
+                    };
+                    const auto put = [&](int s, std::uint32_t u, std::uint32_t v, std::uint32_t w) {
+                        if (s < 0) indices.insert(indices.end(), {u, v, w});
+                        else todo.push_back({u, v, w});
+                    };
+                    // Turn the triangle until `a` is alone on its side, or on the line.
+                    while (side(a) == side(b) || side(a) == side(c) || (side(b) == 0 || side(c) == 0))
+                        std::tie(a, b, c) = std::make_tuple(b, c, a);
+                    if (side(a) == 0) {
+                        const std::uint32_t m = cut(b, c, line);
+                        put(side(b), a, b, m);
+                        put(side(c), a, m, c);
+                    } else {
+                        const std::uint32_t m = cut(a, b, line), n = cut(c, a, line);
+                        put(side(a), a, m, n);
+                        put(side(b), m, b, c);
+                        put(side(b), m, c, n);
+                    }
+                }
+            }
+            batch.first = first;
+            batch.count = std::uint32_t(indices.size()) - first;
+        }
+        mesh.indices = std::move(indices);
+    }
+    return at;
+}
+
 /// Merges lights that fall within one `cell` (pixels) of the screen into one,
 /// at their mean position, with `weight` their count. Only plain lights merge:
 /// steady, all-round, same colour and kind (runway or area); flashing,
@@ -284,8 +307,7 @@ struct ModelLayer::Impl {
     std::vector<ComponentIndex> components;
     cdb13::LightTypes light_types;
     std::unordered_map<int, cdb13::LightLook> looks;  // by LTYP, filled on first use (under `m`)
-    TileSet t2d_tiles, t2d_tree;  // tiles with a tiled 2D model file, and their ancestors
-    std::unordered_map<cdb13::TileAddress, std::shared_ptr<ModelSlot>, TileAddressHash> t2d_slots;  // main thread
+    std::vector<std::unique_ptr<SurfaceLayer>> surfaces;
 
     // Shared with the workers, under `m`.
     mutable std::mutex m;
@@ -383,8 +405,9 @@ struct ModelLayer::Impl {
             openflight::Model model;
             ExternalLoader external;
             fs::path model_dir;
-            if (s->tiled_2d) {
-                load_tiled_2d(s);
+            if (s->surface) {
+                if (s->surface->network) load_network(s);
+                else load_tiled_2d(s);
                 return;
             }
             if (s->geospecific) {
@@ -439,6 +462,13 @@ struct ModelLayer::Impl {
         }
     }
 
+    /// How closely a surface follows the terrain, metres: about the post spacing
+    /// of its tile's LOD (1024 posts a side from LOD 0 on, Vol 1 §7.1.2), but no
+    /// closer than `least`.
+    static double surface_spacing(const cdb13::GeoExtent& e, double least) {
+        return std::max(least, (e.north - e.south) * 110574.0 / 1024.0);
+    }
+
     /// A tiled 2D model (runways, taxiways, aprons): one OpenFlight file per
     /// tile (CDB 1.3 Vol 1 §10.8.3), laid on the terrain.
     void load_tiled_2d(const std::shared_ptr<ModelSlot>& s) {
@@ -471,27 +501,71 @@ struct ModelLayer::Impl {
             return g.value_or(0.0);
         };
         s->anchor = geodetic_to_ecef({clat, clon, ground_at(clat, clon)});
+        // A runway can be two triangles: cut them to follow the terrain. All faces
+        // are cut along one grid and take their height from its points, so
+        // markings stay on the pavement whatever the terrain does under them.
+        const double cell = surface_spacing(e, 30.0) / std::sqrt(2.0);
+        const double dx = cell / (111320.0 * std::cos(clat * kDegToRad)), dy = cell / 110574.0;
+        const std::vector<std::array<double, 2>> at = cut_to_grid(mesh, dx, dy);
+        const auto place = [&](double i, double j) {
+            return std::make_pair((offsets ? e.south : 0.0) + j * dy, (offsets ? e.west : 0.0) + i * dx);
+        };
+        std::map<std::pair<double, double>, std::optional<double>> grid;
+        const auto grid_height = [&](double i, double j) {
+            const auto [it, added] = grid.try_emplace({i, j});
+            if (added && ground) {
+                const auto [lat, lon] = place(i, j);
+                it->second = ground(lat, lon);
+            }
+            return it->second;
+        };
+        const auto surface_height = [&](double x, double y) {
+            const double i = std::floor(x), j = std::floor(y);
+            double u = x - i, v = y - j;
+            const bool upper = u + v > 1.0;
+            const auto o = grid_height(i + upper, j + upper);
+            const auto p = grid_height(i + !upper, j + upper), q = grid_height(i + upper, j + !upper);
+            if (upper) u = 1.0 - u, v = 1.0 - v;
+            // p is the neighbour along x, q along y.
+            if (o && p && q) return *o + u * (*p - *o) + v * (*q - *o);
+            const auto [lat, lon] = place(x, y);  // at the edge of the terrain
+            return ground_at(lat, lon);
+        };
         float radius = 0;
         for (std::size_t i = 0; i + 2 < mesh.positions.size(); i += 3) {
-            const double lon = offsets ? e.west + mesh.positions[i] : mesh.positions[i];
-            const double lat = offsets ? e.south + mesh.positions[i + 1] : mesh.positions[i + 1];
-            const Vec3d p = geodetic_to_ecef({lat, lon, ground_at(lat, lon) + mesh.positions[i + 2]}) - s->anchor;
+            const auto [x, y] = at[i / 3];
+            const auto [lat, lon] = place(x, y);
+            const Vec3d p = geodetic_to_ecef({lat, lon, surface_height(x, y) + mesh.positions[i + 2]}) - s->anchor;
             const Vec3d up = ellipsoid_up(lat, lon);
             mesh.positions[i] = float(p.x), mesh.positions[i + 1] = float(p.y), mesh.positions[i + 2] = float(p.z);
             mesh.normals[i] = float(up.x), mesh.normals[i + 1] = float(up.y), mesh.normals[i + 2] = float(up.z);
             radius = std::max(radius, float(length(p)));
         }
         mesh.radius = radius;
+        publish(s, std::move(mesh));
+    }
+
+    void publish(const std::shared_ptr<ModelSlot>& s, ModelMesh mesh) {
         auto ready = std::make_shared<const ModelMesh>(std::move(mesh));
         std::lock_guard<std::mutex> lock(m);
         std::atomic_store(&s->mesh, std::shared_ptr<const ModelMesh>(std::move(ready)));
         s->state.store(kReady, std::memory_order_release);
     }
 
-    /// Tiled 2D model tiles to draw: the finest existing tile near the camera
+    /// One tile of a road, rail, power line or water network, laid on the terrain.
+    void load_network(const std::shared_ptr<ModelSlot>& s) {
+        const auto t = store->read_vector(s->tile, *s->surface->network);
+        if (!t) throw std::runtime_error("a network tile is gone");
+        VectorMesh v = build_vector_mesh(*t, ground, surface_spacing(cdb13::extent(s->tile), 10.0));
+        s->anchor = v.anchor;
+        publish(s, std::move(v.mesh));
+    }
+
+    /// Tiles of a surface layer to draw: the finest existing tile near the camera
     /// (a finer tile replaces its coarser parent), coarser ones further away.
-    void select_t2d(const cdb13::TileAddress& tile, std::optional<cdb13::TileAddress> fallback, const Camera& cam,
-                    double far_distance, std::vector<cdb13::TileAddress>& out) const {
+    static void select_surface(const SurfaceLayer& layer, const cdb13::TileAddress& tile,
+                               std::optional<cdb13::TileAddress> fallback, const Camera& cam, double far_distance,
+                               std::vector<cdb13::TileAddress>& out) {
         const cdb13::GeoExtent e = cdb13::extent(tile);
         const double mid_lat = (e.south + e.north) / 2;
         const double width = (e.east - e.west) * std::cos(mid_lat * kDegToRad) * 111320.0;
@@ -499,16 +573,16 @@ struct ModelLayer::Impl {
         const double radius = 0.5 * std::hypot(width, height) + 1000.0;
         const double d_centre = length(centre_of(e) - cam.position);
         if (d_centre - radius > far_distance) return;
-        if (t2d_tiles.count(tile)) fallback = tile;
+        if (layer.tiles.count(tile)) fallback = tile;
         bool refine = false;
         if (d_centre < 3.0 * std::max(width, height))
             for (const cdb13::TileAddress& k : child_tiles(tile))
-                if (t2d_tree.count(k)) refine = true;
+                if (layer.tree.count(k)) refine = true;
         if (refine) {
             // A finer tile replaces its coarser parent, as for vector tiles (CDB
             // 1.3 Vol 1 §10.7.1.6.4; the spec says nothing for tiled 2D models).
             for (const cdb13::TileAddress& k : child_tiles(tile))
-                if (t2d_tree.count(k)) select_t2d(k, std::nullopt, cam, far_distance, out);
+                if (layer.tree.count(k)) select_surface(layer, k, std::nullopt, cam, far_distance, out);
         } else if (fallback) {
             out.push_back(*fallback);
         }
@@ -647,6 +721,11 @@ struct ModelLayer::Impl {
                 s.size = p.size;
             });
         }
+        // The same point seen again, also from a coarser or finer tile that copies it, keeps its id.
+        std::uint64_t h64 = std::hash<std::string>{}(key);
+        for (const double v : {pos.lat, pos.lon, ao1})
+            h64 ^= std::hash<double>{}(v) + 0x9e3779b97f4a7c15ull + (h64 << 6) + (h64 >> 2);
+        p.id = h64;
         out.push_back(std::move(p));
     }
 
@@ -738,12 +817,31 @@ ModelLayer::ModelLayer(const fs::path& cdb_root, GroundHeight ground, ModelLayer
         }
         if (!ci.tiles.empty()) d.components.push_back(std::move(ci));
     }
-    for (const cdb13::TileFile& f : d.store->list_tiles({cdb13::kT2DModelGeometry, std::nullopt, std::nullopt})) {
-        if (f.extension != "flt") continue;
-        d.t2d_tiles.insert(f.tile);
-        for (std::optional<cdb13::TileAddress> t = f.tile; t; t = cdb13::parent_tile(*t))
-            if (!d.t2d_tree.insert(*t).second) break;
-    }
+    // Surfaces laid on the terrain: tiled 2D models, and the networks (CDB 1.3
+    // Vol 1 Tables 5-27 to 5-30; the airport network, 201 S003, is left out: it
+    // repeats the runways and taxiways of the tiled 2D models).
+    const auto add_surface = [&](std::optional<cdb13::VectorComponent> network, int order) {
+        auto layer = std::make_unique<SurfaceLayer>();
+        layer->network = network;
+        layer->drape_order = order;
+        const int dataset = network ? network->dataset : cdb13::kT2DModelGeometry;
+        for (const cdb13::TileFile& f : d.store->list_tiles({dataset, std::nullopt, std::nullopt})) {
+            if (network ? f.extension != "shp" || f.selector1 != network->selector1 ||
+                              f.selector2 != cdb13::feature_selector2(network->kind)
+                        : f.extension != "flt")
+                continue;
+            layer->tiles.insert(f.tile);
+            for (std::optional<cdb13::TileAddress> t = f.tile; t; t = cdb13::parent_tile(*t))
+                if (!layer->tree.insert(*t).second) break;
+        }
+        if (!layer->tiles.empty()) d.surfaces.push_back(std::move(layer));
+    };
+    add_surface(std::nullopt, 3);
+    add_surface(cdb13::VectorComponent{cdb13::kRoadNetwork, 2, cdb13::FeatureKind::lineal}, 2);
+    add_surface(cdb13::VectorComponent{cdb13::kRailRoadNetwork, 2, cdb13::FeatureKind::lineal}, 1);
+    add_surface(cdb13::VectorComponent{cdb13::kPowerLineNetwork, 2, cdb13::FeatureKind::lineal}, 0);
+    add_surface(cdb13::VectorComponent{cdb13::kHydrographyNetwork, 2, cdb13::FeatureKind::lineal}, 0);
+    add_surface(cdb13::VectorComponent{cdb13::kHydrographyNetwork, 2, cdb13::FeatureKind::polygon}, 0);
     const int n = std::max(1, options.worker_threads);
     for (int i = 0; i < n; ++i) d.workers.emplace_back([this] { impl_->worker_loop(); });
 }
@@ -757,7 +855,7 @@ ModelLayer::~ModelLayer() {
     for (std::thread& t : impl_->workers) t.join();
 }
 
-bool ModelLayer::has_models() const { return !impl_->components.empty() || !impl_->t2d_tiles.empty(); }
+bool ModelLayer::has_models() const { return !impl_->components.empty() || !impl_->surfaces.empty(); }
 
 const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const ModelView& view) {
     Impl& d = *impl_;
@@ -847,6 +945,7 @@ const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const
                 inst.mesh = mesh;
                 inst.position = p.position;
                 inst.axes = p.axes;
+                inst.id = p.id;
                 inst.distance = float(dist);
                 d.instances.push_back(std::move(inst));
             } else if (st == kIdle) {
@@ -857,36 +956,50 @@ const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const
         }
     }
 
-    // Tiled 2D models (runways, taxiways, aprons).
-    if (view.tiled_2d && !d.t2d_tiles.empty()) {
-        std::vector<cdb13::TileAddress> t2d;
-        for (const cdb13::TileAddress& t : d.t2d_tree)
-            if (t.lod == cdb13::kMinLod) d.select_t2d(t, std::nullopt, camera, view.far_distance, t2d);
-        for (const cdb13::TileAddress& t : t2d) {
-            auto& slot = d.t2d_slots[t];
+    // Surfaces laid on the terrain: runways, roads, water, ...
+    for (std::size_t li = 0; li < d.surfaces.size(); ++li) {
+        SurfaceLayer& layer = *d.surfaces[li];
+        if (!(layer.network ? view.networks : view.tiled_2d)) continue;
+        const double range = layer.network ? view.network_distance : view.far_distance;
+        std::vector<cdb13::TileAddress> tiles;
+        for (const cdb13::TileAddress& t : layer.tree)
+            if (t.lod == cdb13::kMinLod) Impl::select_surface(layer, t, std::nullopt, camera, range, tiles);
+        TileSet drawn;
+        const auto draw = [&](const cdb13::TileAddress& t) {  // false if the tile is not loaded
+            const auto it = layer.slots.find(t);
+            if (it == layer.slots.end() || it->second->state.load(std::memory_order_acquire) != kReady) return false;
+            ModelSlot& slot = *it->second;
+            slot.last_used.store(d.frame, std::memory_order_relaxed);
+            const auto mesh = std::atomic_load(&slot.mesh);
+            if (!mesh) return false;
+            if (!drawn.insert(t).second || mesh->indices.empty()) return true;
+            if (!view.surfaces_out_of_view && !frustum.intersects_sphere(slot.anchor, double(mesh->radius))) return true;
+            ModelInstance inst;
+            inst.surface = true;
+            inst.mesh = mesh;
+            inst.position = slot.anchor;
+            inst.axes = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+            // Power lines hang in the air; everything else lies on the terrain.
+            inst.draped = !layer.network || layer.network->dataset != cdb13::kPowerLineNetwork;
+            inst.drape_order = layer.drape_order;
+            inst.id = (std::uint64_t(TileAddressHash{}(t)) * 31u + li) ^ 0x5bd1e995u;
+            // To the nearest point it can have: the anchor of a large tile may be far away.
+            inst.distance = float(std::max(0.0, length(slot.anchor - camera.position) - double(mesh->radius)));
+            d.instances.push_back(std::move(inst));
+            ++(layer.network ? s.networks : s.tiled_2d);
+            return true;
+        };
+        for (const cdb13::TileAddress& t : tiles) {
+            auto& slot = layer.slots[t];
             if (!slot) {
                 slot = std::make_shared<ModelSlot>();
-                slot->tiled_2d = true;
+                slot->surface = &layer;
                 slot->tile = t;
             }
-            const double dist = length(Impl::centre_of(cdb13::extent(t)) - camera.position);
-            const int st = slot->state.load(std::memory_order_acquire);
-            if (st == kIdle) {
+            if (slot->state.load(std::memory_order_acquire) == kIdle)
                 to_load.push_back({0.0, slot, 0});  // first: few and large
-                continue;
-            }
-            if (st != kReady) continue;
-            const auto mesh = std::atomic_load(&slot->mesh);
-            if (!mesh || mesh->indices.empty()) continue;
-            if (!frustum.intersects_sphere(slot->anchor, double(mesh->radius))) continue;
-            ModelInstance inst;
-            inst.mesh = mesh;
-            inst.position = slot->anchor;
-            inst.axes = {1, 0, 0, 0, 1, 0, 0, 0, 1};
-            inst.draped = true;
-            inst.distance = float(dist);
-            d.instances.push_back(std::move(inst));
-            ++s.tiled_2d;
+            // Until a finer tile is loaded, the coarser one it replaces stays.
+            for (std::optional<cdb13::TileAddress> at = t; at && !draw(*at);) at = cdb13::parent_tile(*at);
         }
     }
 
@@ -920,8 +1033,12 @@ const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const
     }
     s.waiting_for_model += to_load.size();
 
-    std::sort(d.instances.begin(), d.instances.end(),
-              [](const ModelInstance& a, const ModelInstance& b) { return a.distance < b.distance; });
+    // Draped surfaces from the lowest up, then the rest, nearest first.
+    std::sort(d.instances.begin(), d.instances.end(), [](const ModelInstance& a, const ModelInstance& b) {
+        if (a.draped != b.draped) return a.draped;
+        if (a.draped && a.drape_order != b.drape_order) return a.drape_order < b.drape_order;
+        return a.distance < b.distance;
+    });
     if (d.instances.size() > view.max_instances) d.instances.resize(view.max_instances);
     s.instances = d.instances.size();
     s.lights_in_range = d.light_list.size();
@@ -961,16 +1078,19 @@ const std::vector<ModelInstance>& ModelLayer::update(const Camera& camera, const
         std::size_t bytes = 0, count = 0;
         std::vector<ModelSlot*> old;
         std::unordered_map<const MeshTexture*, std::size_t> users;  // texture -> meshes holding it
-        for (auto& [key, slot] : d.slots) {
-            if (slot->state.load() != kReady) continue;
+        const auto count_slot = [&](const std::shared_ptr<ModelSlot>& slot) {
+            if (slot->state.load() != kReady) return;
             const auto mesh = std::atomic_load(&slot->mesh);
-            if (!mesh) continue;
+            if (!mesh) return;
             bytes += mesh->memory_bytes();
             for (const auto& t : mesh->textures)
                 if (t && users[t.get()]++ == 0) bytes += t->rgba.size();
             ++count;
             if (slot->last_used.load() + 120 < d.frame) old.push_back(slot.get());
-        }
+        };
+        for (auto& [key, slot] : d.slots) count_slot(slot);
+        for (auto& layer : d.surfaces)
+            for (auto& [tile, slot] : layer->slots) count_slot(slot);
         s.meshes = count;
         if (bytes > d.options.mesh_budget_bytes) {
             std::sort(old.begin(), old.end(), [](ModelSlot* a, ModelSlot* b) { return a->last_used < b->last_used; });
